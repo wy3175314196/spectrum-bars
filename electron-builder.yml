@@ -1,0 +1,16 @@
+appId: com.spectrumbars.app
+productName: SpectrumBars
+directories:
+  buildResources: build
+files:
+  - out/**
+  - package.json
+extraResources:
+  - from: sidecar/loopback/dist/loopback-capture.exe
+    to: loopback-capture.exe
+win:
+  target:
+    - nsis
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true

@@ -1,0 +1,10 @@
+node_modules/
+out/
+sidecar/loopback/bin/
+sidecar/loopback/obj/
+sidecar/loopback/dist/
+dist/
+dist-portable/
+release/
+.verify/
+*.log
