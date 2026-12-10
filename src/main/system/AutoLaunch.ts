@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process'
+import { execFile } from 'node:child_process'
 import { app } from 'electron'
 
 /** 开机自启的实时状态 */
@@ -20,6 +20,21 @@ function normalize(s: string): string {
   return s.toLowerCase().replace(/[-_\s]/g, '')
 }
 
+/**
+ * 跑一次 reg.exe。
+ *
+ * 必须异步：注册表读写要几十毫秒，而主线程同时在转发 PCM ——
+ * 同步阻塞会让 sidecar 的 stdout 管道反压，表现为音频断流。
+ */
+function execReg(args: string[]): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile('reg', args, { encoding: 'utf8', windowsHide: true, timeout: 3000 }, (err, stdout) => {
+      if (err) reject(err)
+      else resolve(stdout)
+    })
+  })
+}
+
 /** 开机自启：Windows 下写在当前用户注册表的 Run 项 */
 export class AutoLaunch {
   /** Run 项位置；只影响当前用户，不需要管理员权限 */
@@ -31,7 +46,7 @@ export class AutoLaunch {
   }
 
   /**
-   * 直接读注册表拿到的命令。
+   * 读出整段 Run 项。
    *
    * 为什么要绕开 `getLoginItemSettings`：
    * 它只认「当前进程路径」对应的条目。开发模式下进程是 electron.exe，
@@ -42,27 +57,37 @@ export class AutoLaunch {
    * 而开发模式下 app.getName() 给的是包名（spectrum-bars），两者对不上。
    * 所以整段读出来再按「归一化后包含」匹配。
    */
-  private registryCommand(): string {
+  private async queryRunKey(): Promise<string> {
     if (process.platform !== 'win32') return ''
     try {
-      const out = execFileSync('reg', ['query', AutoLaunch.RUN_KEY], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 3000
-      })
-      const needle = normalize(this.entryName)
-      for (const line of out.split(/\r?\n/)) {
-        if (!line.includes('REG_SZ')) continue
-        const idx = line.indexOf('REG_SZ')
-        const rawName = line.slice(0, idx).trim()
-        if (!normalize(rawName).includes(needle)) continue
-        return line.slice(idx + 'REG_SZ'.length).trim()
-      }
-      return ''
+      return await execReg(['query', AutoLaunch.RUN_KEY])
     } catch {
       // 项不存在时 reg 会以非零码退出，这里视为「没有自启」
       return ''
     }
+  }
+
+  /** 解析出属于本程序的条目（项名 + 值） */
+  private parseEntries(out: string): Array<{ name: string; value: string }> {
+    const needle = normalize(this.entryName)
+    const rows: Array<{ name: string; value: string }> = []
+    for (const line of out.split(/\r?\n/)) {
+      if (!line.includes('REG_SZ')) continue
+      const idx = line.indexOf('REG_SZ')
+      const rawName = line.slice(0, idx).trim()
+      if (!normalize(rawName).includes(needle)) continue
+      rows.push({ name: rawName, value: line.slice(idx + 'REG_SZ'.length).trim() })
+    }
+    return rows
+  }
+
+  private async registryEntries(): Promise<string[]> {
+    return this.parseEntries(await this.queryRunKey()).map(row => row.name)
+  }
+
+  private async registryCommand(): Promise<string> {
+    const rows = this.parseEntries(await this.queryRunKey())
+    return rows[0]?.value ?? ''
   }
 
   /**
@@ -71,12 +96,12 @@ export class AutoLaunch {
    * 两者可能不一致：用户完全可以在任务管理器的「启动」页里
    * 把这一项禁用掉，此时设置里仍写着 true。
    */
-  state(): AutoLaunchState {
+  async state(): Promise<AutoLaunchState> {
     const args = ['--autostart']
     // 开发模式下进程是 Electron 可执行文件，需要带上应用目录才能正确启动
     if (!app.isPackaged) args.unshift(app.getAppPath())
 
-    const command = this.registryCommand()
+    const command = await this.registryCommand()
     const loginItem = app.getLoginItemSettings().openAtLogin
     return {
       // 两个来源任一为真即视为启用：注册表是事实，API 反映系统层的开关状态
@@ -88,36 +113,13 @@ export class AutoLaunch {
     }
   }
 
-  isEnabled(): boolean {
-    return this.state().enabled
+  async isEnabled(): Promise<boolean> {
+    return (await this.state()).enabled
   }
 
-  set(enabled: boolean): boolean {
-    this.sync(enabled)
+  async set(enabled: boolean): Promise<boolean> {
+    await this.sync(enabled)
     return this.isEnabled()
-  }
-
-  /** 列出注册表里所有属于本程序的项名 */
-  private registryEntries(): string[] {
-    if (process.platform !== 'win32') return []
-    try {
-      const out = execFileSync('reg', ['query', AutoLaunch.RUN_KEY], {
-        encoding: 'utf8',
-        windowsHide: true,
-        timeout: 3000
-      })
-      const needle = normalize(this.entryName)
-      const names: string[] = []
-      for (const line of out.split(/\r?\n/)) {
-        if (!line.includes('REG_SZ')) continue
-        const idx = line.indexOf('REG_SZ')
-        const rawName = line.slice(0, idx).trim()
-        if (normalize(rawName).includes(needle)) names.push(rawName)
-      }
-      return names
-    } catch {
-      return []
-    }
   }
 
   /**
@@ -130,16 +132,13 @@ export class AutoLaunch {
    *
    * 自己管注册表就没有这个问题：按项名归一化后匹配，删干净再写。
    */
-  sync(enabled: boolean): void {
+  async sync(enabled: boolean): Promise<void> {
     if (process.platform === 'win32') {
-      const existing = this.registryEntries()
+      const existing = await this.registryEntries()
       // 先清掉所有旧项，避免同一程序留下多条互相打架
       for (const name of existing) {
         try {
-          execFileSync('reg', ['delete', AutoLaunch.RUN_KEY, '/v', name, '/f'], {
-            windowsHide: true,
-            timeout: 3000
-          })
+          await execReg(['delete', AutoLaunch.RUN_KEY, '/v', name, '/f'])
         } catch {
           // 删不掉就跳过，后面还会重新判断
         }
@@ -150,11 +149,7 @@ export class AutoLaunch {
       if (!app.isPackaged) args.unshift(app.getAppPath())
       const command = [process.execPath, ...args].map(a => `"${a}"`).join(' ')
       try {
-        execFileSync(
-          'reg',
-          ['add', AutoLaunch.RUN_KEY, '/v', this.entryName, '/t', 'REG_SZ', '/d', command, '/f'],
-          { windowsHide: true, timeout: 3000 }
-        )
+        await execReg(['add', AutoLaunch.RUN_KEY, '/v', this.entryName, '/t', 'REG_SZ', '/d', command, '/f'])
       } catch {
         // 写失败时退回 Electron 的接口，尽量把功能做成
         app.setLoginItemSettings({ openAtLogin: true, path: process.execPath, args })

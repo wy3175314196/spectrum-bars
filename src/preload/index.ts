@@ -42,6 +42,7 @@ const api: SpectrumApi = {
     autoLaunchState: () => ipcRenderer.invoke(IPC.systemAutoLaunchGet),
     setAutoLaunch: (enabled: boolean) => ipcRenderer.invoke(IPC.systemAutoLaunchSet, enabled),
     openStartupSettings: () => ipcRenderer.invoke(IPC.systemOpenStartupSettings),
+    displays: () => ipcRenderer.invoke(IPC.systemDisplays),
     onPowerResume: listener => {
       const handler = (): void => listener()
       ipcRenderer.on(IPC.systemPowerResume, handler)
@@ -85,8 +86,32 @@ const api: SpectrumApi = {
     info: () => ipcRenderer.invoke(IPC.logsInfo)
   },
 
+  presets: {
+    exportAll: () => ipcRenderer.invoke(IPC.presetsExport),
+    importAll: () => ipcRenderer.invoke(IPC.presetsImport)
+  },
+
   update: {
     check: () => ipcRenderer.invoke(IPC.updateCheck)
+  },
+
+  exporter: {
+    onShot: listener => {
+      const handler = (): void => listener()
+      ipcRenderer.on(IPC.exportShot, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC.exportShot, handler)
+      }
+    },
+    onRecordToggle: listener => {
+      const handler = (): void => listener()
+      ipcRenderer.on(IPC.exportRecordToggle, handler)
+      return () => {
+        ipcRenderer.removeListener(IPC.exportRecordToggle, handler)
+      }
+    },
+    save: (data, ext) => ipcRenderer.invoke(IPC.exportSave, data, ext),
+    reportRecording: recording => ipcRenderer.send(IPC.exportRecording, recording)
   },
   window: {
     minimize: () => ipcRenderer.send(IPC.windowMinimize),

@@ -28,7 +28,15 @@ namespace LoopbackCapture;
 /// </summary>
 internal static class Program
 {
-    private const int ChunkFrames = 2048;
+    /// <summary>
+    /// 攒满多少帧写一次 stdout。
+    ///
+    /// 这个值直接决定额外延迟：WASAPI 按设备周期（通常 10ms 上下）回调，
+    /// 攒满才写就等于把采集到的数据在内存里多压这么久。2048 帧在 48kHz 下是 42.7ms，
+    /// 整条链路的延迟几乎翻倍；512 帧约 10.7ms，IPC 次数从 23 次/秒升到 90 次/秒，
+    /// 对主进程来说是可忽略的开销。
+    /// </summary>
+    private const int ChunkFrames = 512;
     private static readonly Guid IeeeFloatSubFormat = new("00000003-0000-0010-8000-00aa00389b71");
 
     /// <summary>转义成带引号的 JSON 字符串字面量</summary>

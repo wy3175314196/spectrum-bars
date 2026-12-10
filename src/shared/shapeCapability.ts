@@ -15,7 +15,7 @@ import type { SpectrumShape } from './settings'
  */
 
 /** 位置取自极坐标/二维网格，不受横向边缘淡出影响 */
-const POLAR_SHAPES = new Set<SpectrumShape>(['radial', 'spiral', 'spokes'])
+const POLAR_SHAPES = new Set<SpectrumShape>(['radial', 'spiral', 'spokes', 'arcs'])
 
 /** 沿一条线排开：有横向基线和柱端位置（不等于有柱体内部） */
 const COLUMN_SHAPES = new Set<SpectrumShape>([
@@ -27,7 +27,10 @@ const COLUMN_SHAPES = new Set<SpectrumShape>([
   'fork',
   'cloud',
   'beads',
-  'ridge'
+  'ridge',
+  'area',
+  'tiles',
+  'ripples'
 ])
 
 /** 能量流光要沿柱体竖向流动，必须是真正的竖直柱 */
@@ -82,6 +85,7 @@ export function supportsEndpointRipple(shape: SpectrumShape): boolean {
 export function effectApplicability(shape: SpectrumShape): Record<string, boolean> {
   return {
     bloom: true,
+    glow: true,
     peakHold: supportsPeakHold(shape),
     spectrumColor: true,
     aura: true,

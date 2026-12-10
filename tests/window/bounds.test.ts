@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { adaptiveBounds } from '../../src/main/window/bounds'
+import { adaptiveBounds, pickDisplay } from '../../src/main/window/bounds'
 
 const MIN = { width: 560, height: 280 }
 
@@ -83,5 +83,29 @@ describe('占屏比例', () => {
   it('比例超过 1 时被夹到铺满', () => {
     const b = adaptiveBounds([screen(1920, 1040)], MIN, 2)
     expect(b.width).toBe(1920)
+  })
+})
+
+describe('pickDisplay', () => {
+  const primary = { id: 1, bounds: { x: 0, y: 0, width: 1920, height: 1080 } }
+  const second = { id: 2, bounds: { x: 1920, y: 0, width: 2560, height: 1440 } }
+
+  it('null 表示主屏', () => {
+    expect(pickDisplay([primary, second], null, primary)).toBe(primary)
+  })
+
+  it('按 id 选中另一块屏', () => {
+    expect(pickDisplay([primary, second], 2, primary)).toBe(second)
+  })
+
+  it('选中的屏已经拔掉时回退主屏', () => {
+    expect(pickDisplay([primary], 2, primary)).toBe(primary)
+  })
+
+  it('选中的屏决定了窗口位置', () => {
+    const target = pickDisplay([primary, second], 2, primary)
+    const b = adaptiveBounds([target], MIN, 1)
+    expect(b.x).toBe(1920)
+    expect(b.width).toBe(2560)
   })
 })

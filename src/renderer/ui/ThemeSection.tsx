@@ -1,5 +1,5 @@
 import type { SettingsPatch, ThemeId } from '../../shared/settings'
-import { DEFAULT_SETTINGS } from '../../shared/settings'
+import { cloneAppearance, DEFAULT_SETTINGS, snapshotCustom } from '../../shared/settings'
 import { THEMES, themePatch } from '../../shared/themes'
 import type { SectionProps } from './sections'
 import { SectionHead } from './sections'
@@ -43,17 +43,40 @@ export function ThemeSection({ settings, onPatch }: SectionProps) {
       // 直接覆盖成 { customImage: null } 会把主题背景一起抹掉
       background: { ...(merged.appearance?.background ?? {}), customImage: null }
     }
-    onPatch(merged)
+    /*
+     * 套主题前把用户当前的自定义外观存成快照。
+     *
+     * 主题会整体覆盖形态 / 配色 / 背景 / 特效，没有快照的话，
+     * 点「不使用主题」只能回到出厂默认 —— 用户调好的那套就永久丢了。
+     * 只有当前不在主题里才写快照：已经在主题里再点另一个主题，
+     * 不该把上一套主题的参数当成"用户自己调的东西"存下来。
+     */
+    const custom =
+      settings.appearance.theme === null ? snapshotCustom(settings.appearance) : settings.presets.custom
+    onPatch({ ...merged, presets: { custom, activeId: null } })
   }
 
   /**
-   * 不使用主题：回到出厂默认的一套参数。
+   * 不使用主题：优先还原套主题前用户自己调好的那套外观。
    *
    * 主题是可选的 —— 很多人只想在桌面上放一条干净的频谱，
-   * 不想被某套配色和背景绑住。这里把外观与特效恢复默认，
-   * 并把 theme 置空，之后各分区重置也会回到出厂值而不是某个主题。
+   * 不想被某套配色和背景绑住。有快照就还原快照（这才是用户真正在用的东西），
+   * 从没套过主题才退回出厂默认。
+   * 壁纸以「当前选中的」为准：套主题后新传的图片不该被快照里的旧图盖掉。
    */
   const clearTheme = (): void => {
+    const saved = settings.presets.custom
+    const wallpaper = settings.appearance.background.customImage
+    if (saved) {
+      const restored = cloneAppearance(saved)
+      restored.theme = null
+      restored.background = {
+        ...restored.background,
+        customImage: wallpaper ?? restored.background.customImage
+      }
+      onPatch({ appearance: restored, presets: { activeId: null } })
+      return
+    }
     onPatch({
       appearance: {
         theme: null,
@@ -86,7 +109,7 @@ export function ThemeSection({ settings, onPatch }: SectionProps) {
 
   return (
     <section className="section">
-      <SectionHead title="主题" onReset={() => undefined} />
+      <SectionHead title="主题" />
 
       <button
         type="button"
@@ -97,7 +120,11 @@ export function ThemeSection({ settings, onPatch }: SectionProps) {
         <span className="theme-plain__dot" />
         <span className="theme-plain__text">
           <strong>不使用主题</strong>
-          <small>恢复出厂的形态、配色与特效，背景保持透明</small>
+          <small>
+            {settings.presets.custom
+              ? '还原你套主题前调好的那套外观'
+              : '恢复出厂的形态、配色与特效，背景保持透明'}
+          </small>
         </span>
       </button>
 

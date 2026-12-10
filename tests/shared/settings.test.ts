@@ -418,3 +418,44 @@ describe('mergeSettings', () => {
     expect(mergeSettings(DEFAULT_SETTINGS, {})).toEqual(DEFAULT_SETTINGS)
   })
 })
+
+describe('显示屏幕', () => {
+  it('默认铺在主屏', () => {
+    expect(DEFAULT_SETTINGS.system.displayId).toBeNull()
+  })
+
+  it('可以指定某块屏，也可以显式改回主屏', () => {
+    const picked = mergeSettings(DEFAULT_SETTINGS, { system: { displayId: 2 } })
+    expect(picked.system.displayId).toBe(2)
+    const back = mergeSettings(picked, { system: { displayId: null } })
+    expect(back.system.displayId).toBeNull()
+  })
+
+  it('落盘校验会丢掉非法的屏幕 id', () => {
+    const parsed = parseSettings({ system: { displayId: 'abc' } })
+    expect(parsed.system.displayId).toBeNull()
+    expect(parseSettings({ system: { displayId: 1.5 } }).system.displayId).toBeNull()
+    expect(parseSettings({ system: { displayId: 3 } }).system.displayId).toBe(3)
+  })
+})
+
+describe('歌词颜色漂移', () => {
+  it('默认开启一档，不需要用户先找到开关', () => {
+    expect(DEFAULT_SETTINGS.lyrics.colorDrift).toBeGreaterThan(0)
+  })
+
+  it('可以调，也可以显式关掉', () => {
+    const on = mergeSettings(DEFAULT_SETTINGS, { lyrics: { colorDrift: 0.8 } })
+    expect(on.lyrics.colorDrift).toBe(0.8)
+    const off = mergeSettings(on, { lyrics: { colorDrift: 0 } })
+    expect(off.lyrics.colorDrift).toBe(0)
+  })
+
+  it('越界值被夹回 0..1', () => {
+    expect(parseSettings({ lyrics: { colorDrift: 5 } }).lyrics.colorDrift).toBe(1)
+    expect(parseSettings({ lyrics: { colorDrift: -2 } }).lyrics.colorDrift).toBe(0)
+    expect(parseSettings({ lyrics: { colorDrift: 'x' } }).lyrics.colorDrift).toBe(
+      DEFAULT_SETTINGS.lyrics.colorDrift
+    )
+  })
+})

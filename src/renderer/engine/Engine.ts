@@ -77,6 +77,7 @@ export class Engine {
     this.silent.fill(0)
     this.levels = this.pool.acquireF32(1)
     this.renderer.applyAppearance(this.settings.appearance)
+    this.renderer.setContentScale(this.settings.system.fillRatio)
     this.configureProcessor()
 
     this.unsubscribeStore = options.store.subscribe(() => this.applySettings(options.store.get()))
@@ -112,8 +113,8 @@ export class Engine {
     this.watcher.stop()
     this.unsubscribeStore()
     this.unsubscribePower()
-    this.supervisor.dispose()
-    void this.graph.dispose()
+    // 先等采集会话关完再关 AudioContext：worklet 节点还连着时上下文先关会抛错
+    void this.supervisor.dispose().finally(() => void this.graph.dispose())
     this.pool.clear()
   }
 
@@ -139,7 +140,14 @@ export class Engine {
     if (this.energy.onset) this.onsetCount++
     this.watchHealth(dt, live)
     if (render) {
-      this.renderer.render(this.levels, this.count, dt, this.energy.value, this.energy.onset)
+      this.renderer.render(
+        this.levels,
+        this.count,
+        dt,
+        this.energy.value,
+        this.energy.onset,
+        this.energy.beat
+      )
     }
   }
 
@@ -223,6 +231,10 @@ export class Engine {
     }
     if (next.system.fpsLimit !== previous.system.fpsLimit) {
       this.scheduler.setFpsLimit(next.system.fpsLimit)
+    }
+    // 占屏比例只缩频谱内容，窗口始终铺满（背景与歌词不跟着缩）
+    if (next.system.fillRatio !== previous.system.fillRatio) {
+      this.renderer.setContentScale(next.system.fillRatio)
     }
     this.renderer.applyAppearance(next.appearance)
     this.syncBarCount()

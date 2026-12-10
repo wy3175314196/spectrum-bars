@@ -1,5 +1,18 @@
 import type { GradientColors } from '../../shared/settings'
 
+/** 流光周期：光带从柱底走到柱顶花多久（秒） */
+const FLOW_SPEED = 0.9
+/** 一个周期里光带可见的时间占比 */
+const FLOW_WINDOW = 0.45
+/** 每个周期出现流光的概率；其余周期这根柱不亮 */
+const FLOW_APPEAR_CHANCE = 0.5
+
+/** 确定性的 0..1 伪随机：同一个输入永远给同一个值，帧间不会抖 */
+function hash01(seed: number): number {
+  const v = Math.sin(seed) * 43758.5453
+  return v - Math.floor(v)
+}
+
 /**
  * 视觉特效集合：辉光、能量流光、声波曲线、背景光晕、景深。
  *
@@ -373,8 +386,15 @@ export class Effects {
   }
 
   /**
-   * 柱内能量流光：一条随时间上移的高亮带。
-   * 用裁剪把光带限制在柱体矩形内，避免溢出。
+   * 柱内能量流光：一条随时间上移的高亮带，**随机出现**。
+   *
+   * 早先是每根柱都在不停地循环流光，看起来像一排走马灯；
+   * 现在每根柱在自己的周期里只亮一小段，而且每个周期都重新掷一次骰子
+   * 决定要不要出现 —— 于是画面上是零星冒出来的流光，而不是齐步走。
+   *
+   * 不用 clip() 把光带限制在柱内 —— 每根柱一次 clip 实测很贵
+   * （与被否决的纵向渐变方案是同一类开销）。光带宽度本来就等于柱宽，
+   * 只需把上下两端夹到柱体范围内即可。
    */
   drawEnergyFlow(
     ctx: CanvasRenderingContext2D,
@@ -387,21 +407,29 @@ export class Effects {
     intensity: number
   ): void {
     if (height < 6) return
+    const cycle = this.time * FLOW_SPEED + phase
+    const t = cycle % 1
+    // 这个周期掷一次骰子：一半的周期不出现
+    if (hash01(Math.floor(cycle) * 12.9898 + phase * 78.233) > FLOW_APPEAR_CHANCE) return
+    // 亮起的那一段里光带从柱底走到柱顶
+    if (t > FLOW_WINDOW) return
+    const u = t / FLOW_WINDOW
     const bandH = Math.min(18, height * 0.45)
-    // phase 让每根柱的流光错开，看起来像能量在流动
-    const t = (this.time * 0.9 + phase) % 1
-    const y = topY + height * (1 - t) - bandH / 2
+    const y = topY + height * (1 - u) - bandH / 2
+    const y0 = Math.max(topY, y - bandH / 2)
+    const y1 = Math.min(topY + height, y + bandH / 2)
+    if (y1 <= y0) return
+    // 首尾淡入淡出，避免凭空出现与消失
+    const fade = Math.min(1, u * 5, (1 - u) * 5)
     ctx.save()
-    ctx.beginPath()
-    ctx.rect(x, topY, barWidth, height)
-    ctx.clip()
+    // 渐变仍按光带自身的坐标建，被夹掉的部分只是不画，边缘的过渡保持不变
     const g = ctx.createLinearGradient(0, y - bandH / 2, 0, y + bandH / 2)
     g.addColorStop(0, withAlpha(color, 0))
-    g.addColorStop(0.5, withAlpha(color, 0.55 * intensity))
+    g.addColorStop(0.5, withAlpha(color, 0.55 * intensity * fade))
     g.addColorStop(1, withAlpha(color, 0))
     ctx.fillStyle = g
     ctx.globalCompositeOperation = 'lighter'
-    ctx.fillRect(x, y - bandH / 2, barWidth, bandH)
+    ctx.fillRect(x, y0, barWidth, y1 - y0)
     ctx.restore()
   }
 
@@ -564,9 +592,99 @@ export function shade(color: string, factor: number): string {
 }
 
 /**
+ * 逐柱取色的缓存。
+ *
+ * 原始做法是每根柱调一次 spectrumColorAt：两次正则 + 两个临时数组 + 一个字符串，
+ * 开着「按频率取色」时每帧最多 3n 次，是渲染层最大的垃圾来源。
+ * 这里把色标预解析成数值，并按「柱序号 × 能量档位」缓存结果字符串 ——
+ * 能量量化到 16 档（每档约 2% 的提亮差，肉眼看不出），稳定后零分配。
+ */
+export class SpectrumPalette {
+  private stopsRef: readonly string[] | null = null
+  private stops = new Float32Array(0)
+  private stopCount = 0
+  private cache: Array<string | undefined> = []
+  private width = 0
+
+  /** 色标或柱数变化时重建；每帧调用，只有真的变了才做事 */
+  configure(stops: readonly string[], barCount: number): void {
+    // 按引用比较：色标数组只在配色/情绪换档时才是新对象，每帧 join 一次等于白分配
+    if (stops !== this.stopsRef) {
+      this.stopsRef = stops
+      this.stopCount = stops.length
+      this.stops = new Float32Array(stops.length * 3)
+      for (let i = 0; i < stops.length; i++) writeHex(this.stops, i * 3, stops[i])
+      this.width = 0
+    }
+    if (barCount !== this.width) {
+      this.width = barCount
+      this.cache = new Array<string | undefined>(barCount * ENERGY_BUCKETS)
+    }
+  }
+
+  /** 第 index 根柱在给定能量下的颜色 */
+  at(index: number, t: number, energy: number): string {
+    const bucket = energy <= 0 ? 0 : Math.min(ENERGY_BUCKETS - 1, Math.round(energy * (ENERGY_BUCKETS - 1)))
+    const slot = index * ENERGY_BUCKETS + bucket
+    const hit = this.cache[slot]
+    if (hit !== undefined) return hit
+    const color = colorFromParsed(this.stops, this.stopCount, t, bucket / (ENERGY_BUCKETS - 1))
+    this.cache[slot] = color
+    return color
+  }
+}
+
+const ENERGY_BUCKETS = 16
+
+function writeHex(target: Float32Array, offset: number, hex: string): void {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(hex)
+  if (!m) {
+    target[offset] = 255
+    target[offset + 1] = 255
+    target[offset + 2] = 255
+    return
+  }
+  const v = parseInt(m[1], 16)
+  target[offset] = (v >> 16) & 255
+  target[offset + 1] = (v >> 8) & 255
+  target[offset + 2] = v & 255
+}
+
+/** 在已解析的色标上按位置 t 采样，并按能量提亮 */
+function colorFromParsed(stops: Float32Array, n: number, t: number, energy: number): string {
+  let r = 255
+  let g = 255
+  let b = 255
+  if (n === 1) {
+    r = stops[0]
+    g = stops[1]
+    b = stops[2]
+  } else if (n > 1) {
+    const clamped = Math.max(0, Math.min(1, t))
+    const pos = clamped * (n - 1)
+    const i = Math.min(n - 2, Math.floor(pos))
+    const f = pos - i
+    const a = i * 3
+    r = Math.round(stops[a] + (stops[a + 3] - stops[a]) * f)
+    g = Math.round(stops[a + 1] + (stops[a + 4] - stops[a + 1]) * f)
+    b = Math.round(stops[a + 2] + (stops[a + 5] - stops[a + 2]) * f)
+  }
+  if (energy <= 0) return `rgb(${r}, ${g}, ${b})`
+  // 向白色混合提亮，但幅度控制在 35% 以内，避免过曝成白条。
+  // 再按原色亮度二次衰减：暖色系（如余烬的橙红）本身已经很亮，
+  // 同样的提亮量会把它们推到纯白，柱子看起来就"褪色"了。
+  const luminance = (r * 0.299 + g * 0.587 + b * 0.114) / 255
+  const brightGuard = Math.max(0.25, 1 - luminance * 0.75)
+  const lift = Math.min(0.35, energy * 0.45) * brightGuard
+  return `rgb(${Math.round(r + (255 - r) * lift)}, ${Math.round(g + (255 - g) * lift)}, ${Math.round(b + (255 - b) * lift)})`
+}
+
+/**
  * 按频率位置在多色标之间插值，并按能量提亮。
  * 低频偏首色、高频偏尾色，让颜色本身携带频率信息；
  * 越响的柱子越亮，画面才有层次而不是一片平铺的色带。
+ *
+ * 逐柱调用请改用 SpectrumPalette（缓存版）；这里保留给一次性取值。
  */
 export function spectrumColorAt(colors: GradientColors, t: number, energy = 0): string {
   const clamped = t < 0 ? 0 : Math.min(t, 1)

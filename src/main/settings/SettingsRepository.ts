@@ -9,6 +9,16 @@ const WRITE_DEBOUNCE_MS = 300
 
 type Listener = (settings: AppSettings) => void
 
+/** 只比较 patch 涉及的顶层项：整份设置序列化一次要几十微秒，滑块拖动时每秒几十次 */
+function hasChange(before: AppSettings, after: AppSettings, patch: SettingsPatch): boolean {
+  const current = before as unknown as Record<string, unknown>
+  const next = after as unknown as Record<string, unknown>
+  for (const key of Object.keys(patch)) {
+    if (JSON.stringify(next[key]) !== JSON.stringify(current[key])) return true
+  }
+  return false
+}
+
 /** 设置的唯一权威来源：内存快照 + userData/settings.json 落盘 */
 export class SettingsRepository {
   private readonly file = join(app.getPath('userData'), 'settings.json')
@@ -26,7 +36,12 @@ export class SettingsRepository {
 
   patch(patch: SettingsPatch): AppSettings {
     if (typeof patch !== 'object' || patch === null) return this.cache
-    const next = parseSettings(mergeSettings(this.cache, patch))
+    const merged = mergeSettings(this.cache, patch)
+    // patch 里没有任何一项真的改动就到此为止：拖滑块时大量 tick 落在同一档上，
+    // 白跑一遍全量校验（预设列表最贵）没有任何意义
+    if (!hasChange(this.cache, merged, patch)) return this.cache
+    // 预设是整份设置里最贵的部分，patch 没碰它就沿用已校验的那份
+    const next = parseSettings(merged, patch.presets ? undefined : this.cache.presets)
     if (JSON.stringify(next) === JSON.stringify(this.cache)) return this.cache
     this.cache = next
     this.scheduleWrite()

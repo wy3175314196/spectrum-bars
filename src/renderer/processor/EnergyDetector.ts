@@ -37,6 +37,16 @@ export class EnergyDetector {
     return this.sawOnset
   }
 
+  /**
+   * 当前节拍脉冲 0..1：命中鼓点瞬间为 1，随后按半衰期衰减。
+   *
+   * onset 只说"这一帧有没有鼓点"，渲染层要的是"现在还剩多少冲击感" ——
+   * 后者才能做出跟着鼓点一涨一落的连续观感。
+   */
+  get beat(): number {
+    return this.pulse
+  }
+
   get fastEnergy(): number {
     return this.fast
   }

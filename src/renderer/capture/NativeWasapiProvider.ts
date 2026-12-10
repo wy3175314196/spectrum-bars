@@ -49,6 +49,9 @@ export class NativeWasapiProvider implements CaptureProvider {
       if (Number.isFinite(backlog)) reportPcmBacklog(backlog)
     }
     this.offPcm = window.spectrum.capture.onPcm(frames => {
+      // 上下文被挂起时 worklet 不会消费消息，端口队列只涨不落；
+      // 积压的 PCM 也没有"补播"的价值（可视化只要当下），直接丢弃
+      if (ctx.state !== 'running') return
       node.port.postMessage(frames, [frames])
     })
     this.offStopped = window.spectrum.capture.onNativeStopped(reason => {

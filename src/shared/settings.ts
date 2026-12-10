@@ -214,6 +214,10 @@ export type SpectrumShape =
   | 'cloud'
   | 'beads'
   | 'spokes'
+  | 'area'
+  | 'arcs'
+  | 'tiles'
+  | 'ripples'
 
 export const SPECTRUM_SHAPES = [
   'bars',
@@ -227,7 +231,11 @@ export const SPECTRUM_SHAPES = [
   'fork',
   'cloud',
   'beads',
-  'spokes'
+  'spokes',
+  'area',
+  'arcs',
+  'tiles',
+  'ripples'
 ] as const
 
 export const SHAPE_LABELS: Record<SpectrumShape, string> = {
@@ -242,8 +250,17 @@ export const SHAPE_LABELS: Record<SpectrumShape, string> = {
   fork: '分叉',
   cloud: '点阵云',
   beads: '串珠',
-  spokes: '放射条'
+  spokes: '放射条',
+  area: '声波面',
+  arcs: '同心弧',
+  tiles: '点阵屏',
+  ripples: '涟漪'
 }
+
+/** 叠加形态的可选值：'none' 表示只画主形态 */
+export type OverlayShape = SpectrumShape | 'none'
+
+export const OVERLAY_SHAPES = ['none', ...SPECTRUM_SHAPES] as const
 
 /**
  * 柱体轮廓变体。只改每根柱的 path 形状，
@@ -333,6 +350,21 @@ export const STAGE_BACKGROUNDS = [
   'grid'
 ] as const
 
+export const STAGE_BACKGROUND_LABELS: Record<StageBackground, string> = {
+  none: '无（完全透明）',
+  night: '夜空',
+  aurora: '极光',
+  ember: '余烬',
+  deep: '深水',
+  mono: '纯色',
+  glass: '玻璃',
+  paper: '纸面',
+  cobalt: '钴蓝',
+  nebula: '星云',
+  inkpaper: '纸墨',
+  grid: '网格'
+}
+
 export interface BackgroundSettings {
   mode: BackgroundMode
   /** 毛玻璃模糊半径；transparent / solid 下不生效，但数值保留 */
@@ -420,6 +452,14 @@ export interface EffectSettings {
   /** 柱体回弹：峰值时冲过头再弹回，动感来源 */
   bounce: boolean
   /**
+   * 整体柔光：把画好的频谱缩小、模糊后叠回去。
+   *
+   * 逐柱辉光只是"每根柱子自己的小光圈"，拼在一起仍然是硬边的图形；
+   * 这一层是整幅画面的光晕，柱子之间会互相晕染，才是「发光体」的观感。
+   * 浅色背景上自动跳过（相加混合会把浅底烧成白色）。
+   */
+  glow: boolean
+  /**
    * 各特效的细调参数。
    *
    * 开关只决定「有没有」，这里决定「多大 / 多快 / 多亮」。
@@ -454,6 +494,17 @@ export interface EffectTuning {
   auraSize: number
   /** 回弹力度：越大冲得越过 */
   bounceStrength: number
+  /** 整体柔光的扩散半径倍率 */
+  glowSize: number
+  /** 整体柔光的亮度倍率 */
+  glowStrength: number
+  /**
+   * 鼓点冲击：命中鼓点时亮度与尺寸的额外抬升倍率。
+   *
+   * 0 等于完全跟着能量走、不理会鼓点；调大则重拍更"炸"。
+   * 这一项决定了画面跟音乐的紧密度，是律动感的主要来源。
+   */
+  beatStrength: number
 }
 
 export type ThemeId =
@@ -465,6 +516,8 @@ export type ThemeId =
   | 'dot-ring'
   | 'ink-paper'
   | 'neon-grid'
+  | 'led-matrix'
+  | 'ripple-pond'
 
 export const THEME_IDS = [
   'midnight-glass',
@@ -474,7 +527,9 @@ export const THEME_IDS = [
   'night-tower',
   'dot-ring',
   'ink-paper',
-  'neon-grid'
+  'neon-grid',
+  'led-matrix',
+  'ripple-pond'
 ] as const
 
 export interface AppearanceSettings {
@@ -488,6 +543,14 @@ export interface AppearanceSettings {
   theme: ThemeId | null
   /** 频谱形态 */
   shape: SpectrumShape
+  /**
+   * 叠加形态：与主形态**同时**绘制，用来组合出单形态做不出的画面
+   * （例如「对称柱 + 声波面」= 柱体从一片发光的面里长出来）。
+   * 'none' 表示不叠加。
+   */
+  shape2: OverlayShape
+  /** 叠加形态的不透明度 0..1 */
+  shape2Opacity: number
   /** 柱体轮廓变体（对柱状类形态生效） */
   barStyle: BarStyle
   /** 整体排布 */
@@ -521,6 +584,42 @@ export interface AppearanceSettings {
   background: BackgroundSettings
   particles: ParticleSettings
   effects: EffectSettings
+}
+
+/** 预设名字与数量的上限 */
+export const PRESET_LIMITS = { nameMax: 24, listMax: 24 } as const
+
+/**
+ * 一套保存下来的外观预设。
+ *
+ * 预设只存外观（形态 / 配色 / 背景 / 特效 / 粒子），不动音频、系统与歌词 ——
+ * 那些属于「这台电脑的环境」，换一套风格不该牵连它们。
+ */
+export interface PresetEntry {
+  id: string
+  name: string
+  appearance: AppearanceSettings
+}
+
+export interface PresetSettings {
+  /** 用户保存的全部预设 */
+  list: PresetEntry[]
+  /** 当前正在使用的预设 id；套用后又手动改过任何外观项则置空 */
+  activeId: string | null
+  /**
+   * 套用主题前自动存下的自定义外观。
+   *
+   * 主题会整体覆盖外观参数，没有这份快照的话，
+   * 用户点「不使用主题」只能回到出厂默认，自己调好的那套就永久丢了。
+   */
+  custom: AppearanceSettings | null
+}
+
+/** 预设补丁：整份替换，不做逐项合并（列表与快照都是整体语义） */
+export interface PresetPatch {
+  list?: PresetEntry[]
+  activeId?: string | null
+  custom?: AppearanceSettings | null
 }
 
 export interface AudioSettings {
@@ -621,6 +720,14 @@ export interface LyricsSettings {
    */
   breathe: number
   /**
+   * 歌词颜色缓慢漂移的幅度 0..1。
+   *
+   * 0 = 关闭（始终用设置里的颜色）。大于 0 时主色、卡拉OK 色与发光色
+   * 会按一个很慢的周期在色相上左右摆动；纯白这类没有色相的颜色会被染上
+   * 一点随时间变化的色彩，否则「变色」根本看不出来。
+   */
+  colorDrift: number
+  /**
    * 每首歌手动指定的歌词文件。
    * 键是归一化后的「歌名 + 歌手」，值是 .lrc 的绝对路径。
    *
@@ -643,6 +750,20 @@ export interface LyricsSettings {
    * 这里配上目录后程序会扫描并建立索引，不用再手工复制到 lyrics 目录。
    */
   searchDirs: string[]
+  /**
+   * 本地找不到歌词时，是否去酷狗的歌词接口按「歌手 - 歌名」下载。
+   *
+   * 关闭时只认本地文件。开启后每次换歌可能向酷狗发一次查询（歌名 + 歌手），
+   * 下载到的歌词会存进本地歌词目录，之后离线也能用。
+   */
+  online: boolean
+  /**
+   * 实时同步酷狗客户端的本地歌词。
+   *
+   * 开启后程序会盯着酷狗的歌词缓存目录：有新歌词就解密（KRC → LRC）并导入
+   * 程序的歌词目录，当前播放的歌立刻就能显示。全程只读本机文件，不联网。
+   */
+  kugouSync: boolean
 }
 
 /** 窗口在桌面上的位置与大小，单位是 DIP（设备无关像素） */
@@ -682,6 +803,12 @@ export interface SystemSettings {
    * 调低后可以透过设置面板看到背后的频谱，边调参数边看效果。
    */
   settingsOpacity: number
+  /**
+   * 频谱窗口铺在哪块屏幕上；null 表示主屏。
+   *
+   * 存的是 Electron 的 display id：拔掉那块屏时找不到就回退主屏。
+   */
+  displayId: number | null
 }
 
 export interface AppSettings {
@@ -690,12 +817,20 @@ export interface AppSettings {
   audio: AudioSettings
   system: SystemSettings
   lyrics: LyricsSettings
+  presets: PresetSettings
 }
 
 export type DeepPartial<T> = { [K in keyof T]?: T[K] extends object ? DeepPartial<T[K]> : T[K] }
 
-/** 设置补丁：只带需要修改的字段 */
-export type SettingsPatch = Omit<DeepPartial<AppSettings>, 'version'>
+/**
+ * 设置补丁：只带需要修改的字段。
+ *
+ * presets 单独定义补丁类型：预设条目必须是**完整**的外观，
+ * 用 DeepPartial 会让「导入一份预设」变成逐字段合并的半成品。
+ */
+export type SettingsPatch = Omit<DeepPartial<AppSettings>, 'version' | 'presets'> & {
+  presets?: PresetPatch
+}
 
 /** 各数值项的取值范围，UI 滑块与落盘校验共用 */
 export const LIMITS = {
@@ -718,6 +853,7 @@ export const LIMITS = {
   effectIntensity: { min: 0, max: 1 },
   lyricFontSize: { min: 12, max: 48 },
   lyricPosition: { min: 0, max: 1 },
+  lyricColorDrift: { min: 0, max: 1 },
   // 延迟可能非常大（蓝牙耳机、投屏、声卡缓冲），给到 ±15 秒。
   // 范围宽不是为了让人盲猜，而是因为"每首歌单独偏移"需要足够的余量。
   lyricOffset: { min: -15000, max: 15000 },
@@ -738,6 +874,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   appearance: {
     theme: null,
     shape: 'bars',
+    shape2: 'none',
+    shape2Opacity: 0.55,
     barStyle: 'flat',
     layoutMode: 'center',
     mirror: true,
@@ -791,6 +929,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
       ripple: true,
       verticalGradient: true,
       bounce: true,
+      glow: true,
       tuning: {
         bloomSize: 1,
         bloomBright: 1,
@@ -801,7 +940,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
         rippleCount: 2,
         auraStrength: 1,
         auraSize: 1,
-        bounceStrength: 1
+        bounceStrength: 1,
+        glowSize: 1,
+        glowStrength: 1,
+        beatStrength: 1
       }
     }
   },
@@ -822,7 +964,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     windowBounds: null,
     locked: true,
     autoDegrade: true,
-    settingsOpacity: 0.92
+    settingsOpacity: 0.92,
+    displayId: null
   },
   lyrics: {
     enabled: true,
@@ -858,9 +1001,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
     plateColor: '#000000',
     plateRadius: 10,
     breathe: 0.02,
+    colorDrift: 0.4,
+    online: false,
+    kugouSync: false,
     overrides: {},
     offsetOverrides: {},
     searchDirs: []
+  },
+  presets: {
+    list: [],
+    activeId: null,
+    custom: null
   }
 }
 
@@ -895,11 +1046,14 @@ export function mergeSettings(base: AppSettings, patch: SettingsPatch): AppSetti
   const au = patch.audio
   const sy = patch.system
   const ly = patch.lyrics
+  const pr = patch.presets
   return {
     version: 1,
     appearance: {
       theme: a?.theme !== undefined ? a.theme : base.appearance.theme,
       shape: a?.shape ?? base.appearance.shape,
+      shape2: a?.shape2 ?? base.appearance.shape2,
+      shape2Opacity: a?.shape2Opacity ?? base.appearance.shape2Opacity,
       barStyle: a?.barStyle ?? base.appearance.barStyle,
       layoutMode: a?.layoutMode ?? base.appearance.layoutMode,
       mirror: a?.mirror ?? base.appearance.mirror,
@@ -951,6 +1105,7 @@ export function mergeSettings(base: AppSettings, patch: SettingsPatch): AppSetti
         ripple: ef?.ripple ?? base.appearance.effects.ripple,
         verticalGradient: ef?.verticalGradient ?? base.appearance.effects.verticalGradient,
         bounce: ef?.bounce ?? base.appearance.effects.bounce,
+        glow: ef?.glow ?? base.appearance.effects.glow,
         tuning: mergeTuning(ef?.tuning, base.appearance.effects.tuning)
       }
     },
@@ -972,7 +1127,9 @@ export function mergeSettings(base: AppSettings, patch: SettingsPatch): AppSetti
       windowBounds: sy?.windowBounds !== undefined ? sy.windowBounds : base.system.windowBounds,
       locked: sy?.locked ?? base.system.locked,
       autoDegrade: sy?.autoDegrade ?? base.system.autoDegrade,
-      settingsOpacity: sy?.settingsOpacity ?? base.system.settingsOpacity
+      settingsOpacity: sy?.settingsOpacity ?? base.system.settingsOpacity,
+      // null 表示主屏，是合法值，不能用 ?? 判空
+      displayId: sy?.displayId !== undefined ? sy.displayId : base.system.displayId
     },
     lyrics: {
       enabled: ly?.enabled ?? base.lyrics.enabled,
@@ -1005,6 +1162,9 @@ export function mergeSettings(base: AppSettings, patch: SettingsPatch): AppSetti
       plateColor: ly?.plateColor ?? base.lyrics.plateColor,
       plateRadius: ly?.plateRadius ?? base.lyrics.plateRadius,
       breathe: ly?.breathe ?? base.lyrics.breathe,
+      colorDrift: ly?.colorDrift ?? base.lyrics.colorDrift,
+      online: ly?.online ?? base.lyrics.online,
+      kugouSync: ly?.kugouSync ?? base.lyrics.kugouSync,
       shadow: ly?.shadow ?? base.lyrics.shadow,
       plate: ly?.plate ?? base.lyrics.plate,
       glowColor: ly?.glowColor ?? base.lyrics.glowColor,
@@ -1014,6 +1174,16 @@ export function mergeSettings(base: AppSettings, patch: SettingsPatch): AppSetti
       searchDirs: Array.isArray(ly?.searchDirs)
         ? ly.searchDirs.filter((d): d is string => typeof d === 'string')
         : base.lyrics.searchDirs
+    },
+    presets: {
+      list: pr?.list ?? base.presets.list,
+      /*
+       * 手动改过任何外观项就不再算「正在使用某套预设」：
+       * 预设是快照，改完就不再等同于它，标记留着只会误导。
+       * 套用预设 / 套用主题的补丁会显式带上 activeId，不受这条影响。
+       */
+      activeId: pr?.activeId !== undefined ? pr.activeId : a ? null : base.presets.activeId,
+      custom: pr?.custom !== undefined ? pr.custom : base.presets.custom
     }
   }
 }
@@ -1040,6 +1210,56 @@ function sanitizeOffsetOverrides(
     if (typeof v === 'number' && Number.isFinite(v)) out[k] = v
   }
   return out
+}
+
+/** 深拷贝一份外观。外观是纯数据，JSON 往返最省事也最稳 */
+export function cloneAppearance(a: AppearanceSettings): AppearanceSettings {
+  return JSON.parse(JSON.stringify(a)) as AppearanceSettings
+}
+
+/**
+ * 套主题前存下的自定义快照。
+ *
+ * 抹掉主题标记：否则「不使用主题」会把快照里的主题 id 又带回来，
+ * 界面上还是显示套着某个主题。
+ */
+export function snapshotCustom(a: AppearanceSettings): AppearanceSettings {
+  const copy = cloneAppearance(a)
+  copy.theme = null
+  return copy
+}
+
+export function makePresetId(): string {
+  return `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+}
+
+/** 新建一条预设：名字去空白并截断，外观深拷贝（之后改当前外观不影响已存的预设） */
+export function createPreset(
+  name: string,
+  appearance: AppearanceSettings,
+  id: string = makePresetId()
+): PresetEntry {
+  const trimmed = name.trim().slice(0, PRESET_LIMITS.nameMax)
+  return {
+    id,
+    name: trimmed.length > 0 ? trimmed : '未命名预设',
+    appearance: cloneAppearance(appearance)
+  }
+}
+
+/** 把一批预设并入现有列表：同 id 覆盖，新 id 追加，超出上限的从尾部丢弃 */
+export function mergePresetList(
+  current: readonly PresetEntry[],
+  incoming: readonly PresetEntry[]
+): PresetEntry[] {
+  const out = [...current]
+  for (const entry of incoming) {
+    if (!entry || typeof entry.id !== 'string' || entry.id.length === 0) continue
+    const at = out.findIndex(p => p.id === entry.id)
+    if (at >= 0) out[at] = entry
+    else out.push(entry)
+  }
+  return out.slice(0, PRESET_LIMITS.listMax)
 }
 
 /** 细调参数的合并：缺项回落到上一层的值，保证旧配置文件也能读 */

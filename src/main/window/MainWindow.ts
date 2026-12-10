@@ -1,12 +1,10 @@
 import { execFile } from 'node:child_process'
 import { join } from 'node:path'
 import { BrowserWindow, screen, session } from 'electron'
+import { CSP } from '../../shared/csp'
 import type { BackgroundMode } from '../../shared/settings'
 import { attachRendererConsole } from '../logging'
-import { adaptiveBounds } from './bounds'
-
-const CSP =
-  "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'"
+import { adaptiveBounds, pickDisplay } from './bounds'
 
 const MIN_SIZE = { width: 560, height: 280 }
 
@@ -19,9 +17,10 @@ export interface WindowRect {
 }
 
 export interface MainWindowOptions {
-  /** 占屏比例 0..1，默认铺满 */
-  fillRatio?: number /** 自启态：不显示窗口，只驻留托盘 */
+  /** 自启态：不显示窗口，只驻留托盘 */
   silent?: boolean
+  /** 铺在哪块屏幕上；null 表示主屏 */
+  displayId?: number | null
   alwaysOnTop?: boolean
   mousePassthrough?: boolean
   /** 启动时是否锁定（默认锁定，窗口常驻） */
@@ -39,14 +38,19 @@ export class MainWindow {
   private readonly options: MainWindowOptions
   /** 全屏应用把窗口藏起来后，退出全屏要恢复；记录藏起来之前的可见性 */
   private hiddenByFullscreen = false
+  /** 当前铺在哪块屏上；null 表示主屏 */
+  private displayId: number | null
 
   constructor(options: MainWindowOptions = {}) {
     this.options = options
     this.alwaysOnTop = options.alwaysOnTop ?? true
     this.passthrough = options.mousePassthrough ?? true
     this.locked = options.locked ?? true
+    this.displayId = options.displayId ?? null
 
-    const initial = adaptiveBounds(screen.getAllDisplays(), MIN_SIZE, options.fillRatio ?? 1)
+    // 窗口始终铺满整块屏：占屏比例只缩频谱内容，由渲染层处理，
+    // 这样缩小后四周不会露出桌面
+    const initial = adaptiveBounds([this.resolveDisplay()], MIN_SIZE, 1)
 
     this.win = new BrowserWindow({
       ...initial,
@@ -91,6 +95,9 @@ export class MainWindow {
       this.pinToDesktop()
     })
 
+    // 必须在加载页面之前注册：晚于 loadFile 就赶不上首屏的响应头
+    if (app_isPackaged()) applyCsp()
+
     const devUrl = process.env.ELECTRON_RENDERER_URL
     if (devUrl) void this.win.loadURL(devUrl)
     else void this.win.loadFile(join(__dirname, '../renderer/index.html'))
@@ -98,7 +105,6 @@ export class MainWindow {
     this.wireVisibility()
     this.wireCloseGuard()
 
-    if (app_isPackaged()) applyCsp()
     if (process.env.SPECTRUM_DEBUG === '1' || process.env.SPECTRUM_SMOKE_SHOT) forwardConsole(this.win)
   }
 
@@ -258,10 +264,16 @@ export class MainWindow {
    * 置顶：必须用 'screen-saver' 层级，'normal' 会被其他置顶窗口盖住。
    * 穿透与置顶互相独立，可以同时开启。
    */
-  /** 运行期调整占屏比例：重新按工作区计算并居中 */
-  setFillRatio(ratio: number): void {
+  /** 换一块屏幕铺：立刻搬过去 */
+  setDisplay(displayId: number | null): void {
+    this.displayId = displayId
     if (!this.alive()) return
-    this.win.setBounds(adaptiveBounds(screen.getAllDisplays(), MIN_SIZE, ratio))
+    this.win.setBounds(adaptiveBounds([this.resolveDisplay()], MIN_SIZE, 1))
+  }
+
+  /** 选中的屏已经拔掉时回退主屏 */
+  private resolveDisplay(): Electron.Display {
+    return pickDisplay(screen.getAllDisplays(), this.displayId, screen.getPrimaryDisplay())
   }
 
   setAlwaysOnTop(on: boolean): void {

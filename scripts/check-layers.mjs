@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
  * 分层约束（无第三方依赖）：
  * - capture / processor / render 三层只能引用自己和 shared
  * - state 只能引用自己和 shared
- * - ui 只能引用 shared、state 和自己
+ * - preview 只能引用 render 和 shared
+ * - ui 只能引用 shared、state、preview 和自己
  * - 只有 engine 与渲染进程根目录（App.tsx / main.tsx）可以引用三层
  */
 const rendererRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../src/renderer')
@@ -17,8 +18,15 @@ const ALLOWED = {
   processor: ['processor'],
   render: ['render'],
   state: ['state'],
-  ui: ['ui', 'state']
+  preview: ['preview', 'render'],
+  export: ['export'],
+  ui: ['ui', 'state', 'preview']
 }
+
+/** 编排层：允许引用任意层 */
+const UNRESTRICTED_DIRS = new Set(['engine'])
+/** 渲染进程根目录只放这几个入口文件 */
+const ROOT_FILES = new Set(['App.tsx', 'main.tsx', 'env.d.ts'])
 
 const IMPORT_RE = /(?:import|export)\s[^'"]*?from\s*['"]([^'"]+)['"]|import\s*['"]([^'"]+)['"]/g
 
@@ -33,9 +41,23 @@ function* walk(dir) {
 const violations = []
 for (const file of walk(rendererRoot)) {
   const rel = relative(rendererRoot, file)
-  const top = rel.split(sep)[0]
+  const parts = rel.split(sep)
+  const top = parts[0]
+
+  // 新增顶层目录必须先在 ALLOWED 里登记：以前是「不认识就跳过」，
+  // 等于新目录从第一天起就不受任何约束
+  if (parts.length === 1) {
+    if (!ROOT_FILES.has(top)) {
+      violations.push(`${rel}（渲染进程根目录只允许 ${[...ROOT_FILES].join(' / ')}）`)
+    }
+    continue
+  }
+  if (UNRESTRICTED_DIRS.has(top)) continue
   const allowed = ALLOWED[top]
-  if (!allowed) continue
+  if (!allowed) {
+    violations.push(`${rel}（顶层目录 ${top} 没有登记分层规则，请在 ALLOWED 里补上）`)
+    continue
+  }
 
   const source = readFileSync(file, 'utf8')
   for (const match of source.matchAll(IMPORT_RE)) {

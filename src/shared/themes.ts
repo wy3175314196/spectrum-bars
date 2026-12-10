@@ -4,12 +4,14 @@ import type {
   BarStyle,
   EdgeStyle,
   EffectSettings,
+  EffectTuning,
   GradientColors,
   LayoutMode,
   ParticleSettings,
   SpectrumShape,
   ThemeId
 } from './settings'
+import { DEFAULT_SETTINGS } from './settings'
 
 /**
  * 主题：把「形态 + 配色 + 背景 + 特效」打包成一个整体。
@@ -43,7 +45,21 @@ export interface Theme {
     background: BackgroundSettings
     particles: ParticleSettings
   }
-  effects: Partial<EffectSettings>
+  /**
+   * 特效开关与细调。
+   *
+   * 细调只写**与标准值不同的项**：新增一个细调参数时不需要回头改八套主题，
+   * 没写的项由 normalizeEffects 补成标准值。
+   */
+  effects: Partial<Omit<EffectSettings, 'tuning'>> & { tuning?: Partial<EffectTuning> }
+}
+
+/** 把主题里没写的细调项补成标准值，产出可以直接当补丁用的完整特效对象 */
+function normalizeEffects(effects: Theme['effects']): Partial<EffectSettings> {
+  return {
+    ...effects,
+    tuning: { ...DEFAULT_SETTINGS.appearance.effects.tuning, ...(effects.tuning ?? {}) }
+  }
 }
 
 /**
@@ -103,6 +119,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: true,
+      glow: false,
       peakHold: false,
       spectrumColor: true,
       aura: true,
@@ -176,6 +193,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: true,
+      glow: true,
       peakHold: true,
       spectrumColor: true,
       aura: true,
@@ -248,6 +266,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: true,
+      glow: false,
       peakHold: false,
       spectrumColor: true,
       aura: true,
@@ -319,6 +338,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: true,
+      glow: true,
       peakHold: false,
       spectrumColor: true,
       aura: true,
@@ -390,6 +410,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: true,
+      glow: true,
       peakHold: true,
       spectrumColor: true,
       aura: true,
@@ -461,6 +482,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: true,
+      glow: true,
       peakHold: false,
       spectrumColor: true,
       aura: true,
@@ -533,6 +555,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: false,
+      glow: false,
       peakHold: false,
       spectrumColor: true,
       aura: false,
@@ -604,6 +627,7 @@ export const THEMES: Theme[] = [
     },
     effects: {
       bloom: true,
+      glow: true,
       peakHold: false,
       spectrumColor: true,
       aura: true,
@@ -628,6 +652,152 @@ export const THEMES: Theme[] = [
         bounceStrength: 0.5
       }
     }
+  },
+  {
+    id: 'led-matrix',
+    name: '点阵屏',
+    note: '近黑底上一排 LED 电平表，绿到琥珀逐格点亮，像老式音响的显示面板',
+    appearance: {
+      shape: 'tiles',
+      barStyle: 'flat',
+      layoutMode: 'center',
+      mirror: true,
+      barWidth: 5,
+      barGap: 4,
+      barRadius: 1,
+      edgeFade: 0.3,
+      scale: 1,
+      edge: { outline: false, hollow: false },
+      gradient: {
+        palette: 'custom',
+        stops: ['#22c55e', '#4ade80', '#a3e635', '#facc15', '#fb923c'],
+        edge: '#4ade80',
+        core: '#bbf7d0',
+        hotPalette: 'none'
+      },
+      background: {
+        mode: 'transparent',
+        blur: 0,
+        tint: '#020a06',
+        tintOpacity: 0,
+        stage: 'mono',
+        stageOpacity: 1,
+        stageFollowPalette: false,
+        imageOpacity: 1,
+        customImage: null
+      },
+      particles: {
+        enabled: false,
+        intensity: 0,
+        size: 1,
+        speed: 1,
+        life: 1,
+        spread: 1,
+        gravity: 1,
+        lum: 1
+      }
+    },
+    effects: {
+      // 电平表要「干净」：辉光会把格子糊成一片，反而看不出逐格点亮
+      bloom: false,
+      glow: false,
+      peakHold: false,
+      spectrumColor: true,
+      aura: false,
+      energyFlow: false,
+      waveform: false,
+      depthBlur: false,
+      adaptive: false,
+      ripple: false,
+      verticalGradient: false,
+      // 格子是硬边，回弹会让整列抖得看不清
+      bounce: false,
+      intensity: 0.85,
+      tuning: {
+        bloomSize: 1,
+        bloomBright: 1,
+        peakFall: 1,
+        peakHold: 1,
+        rippleSize: 1,
+        rippleLife: 1,
+        rippleCount: 1,
+        auraStrength: 1,
+        auraSize: 1,
+        bounceStrength: 1
+      }
+    }
+  },
+  {
+    id: 'ripple-pond',
+    name: '涟漪池',
+    note: '深水蓝底上每个频段荡开几圈同心圆，低频的圈大、高频的圈小',
+    appearance: {
+      shape: 'ripples',
+      barStyle: 'flat',
+      layoutMode: 'center',
+      mirror: true,
+      barWidth: 3,
+      barGap: 6,
+      barRadius: 2,
+      edgeFade: 0.35,
+      scale: 1,
+      edge: { outline: false, hollow: false },
+      gradient: {
+        palette: 'custom',
+        stops: ['#38bdf8', '#818cf8', '#a78bfa', '#f472b6', '#fb7185'],
+        edge: '#7dd3fc',
+        core: '#e0f2fe',
+        hotPalette: 'none'
+      },
+      background: {
+        mode: 'transparent',
+        blur: 0,
+        tint: '#04101c',
+        tintOpacity: 0,
+        stage: 'deep',
+        stageOpacity: 1,
+        stageFollowPalette: false,
+        imageOpacity: 1,
+        customImage: null
+      },
+      particles: {
+        enabled: true,
+        intensity: 0.25,
+        size: 1,
+        speed: 0.7,
+        life: 1.2,
+        spread: 1,
+        gravity: 0.6,
+        lum: 1
+      }
+    },
+    effects: {
+      bloom: true,
+      glow: true,
+      peakHold: false,
+      spectrumColor: true,
+      aura: true,
+      energyFlow: false,
+      waveform: false,
+      depthBlur: true,
+      adaptive: true,
+      ripple: false,
+      verticalGradient: false,
+      bounce: true,
+      intensity: 0.8,
+      tuning: {
+        bloomSize: 0.8,
+        bloomBright: 1.4,
+        peakFall: 1,
+        peakHold: 1,
+        rippleSize: 1,
+        rippleLife: 1,
+        rippleCount: 1,
+        auraStrength: 1.3,
+        auraSize: 0.6,
+        bounceStrength: 0.7
+      }
+    }
   }
 ]
 
@@ -650,7 +820,7 @@ export function themeAppearance(id: ThemeId | null): Partial<AppearanceSettings>
 export function themeEffects(id: ThemeId | null): Partial<EffectSettings> | undefined {
   if (!id) return undefined
   const theme = themeById(id)
-  return theme ? { ...theme.effects } : undefined
+  return theme ? normalizeEffects(theme.effects) : undefined
 }
 
 export function themePatch(id: ThemeId): {
@@ -661,6 +831,6 @@ export function themePatch(id: ThemeId): {
   if (!theme) return {}
   return {
     appearance: { ...theme.appearance },
-    effects: { ...theme.effects }
+    effects: normalizeEffects(theme.effects)
   }
 }

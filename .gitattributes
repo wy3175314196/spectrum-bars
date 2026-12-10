@@ -1,0 +1,22 @@
+# 歌词文件统一用 LF 存储。
+# 之前没规定换行符，Windows 上检出/写回会来回改，导致上千个文件显示「已修改」
+# 但内容其实一模一样。声明之后 diff 只看真实改动。
+*.lrc text eol=lf
+
+# 源码同样统一 LF，避免不同机器的编辑器把整行都标成修改
+*.ts   text eol=lf
+*.tsx  text eol=lf
+*.js   text eol=lf
+*.mjs  text eol=lf
+*.json text eol=lf
+*.css  text eol=lf
+*.md   text eol=lf
+*.cs   text eol=lf
+
+# 二进制文件不做换行转换
+*.png  binary
+*.jpg  binary
+*.ico  binary
+*.exe  binary
+*.dll  binary
+*.wav  binary

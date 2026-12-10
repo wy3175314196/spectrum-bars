@@ -9,7 +9,7 @@
 2. 在 `SpectrumRenderer.ts` 的 `SHAPE_PAINTERS` 表里注册
 3. 在 `shared/settings.ts` 的 `SPECTRUM_SHAPES` 加名字，`SHAPE_LABELS` 加中文
 4. 在 `shared/shapeCapability.ts` 归类（极坐标 / 柱状 / 有没有柱顶）
-5. 在 `shared/shapeProfiles.ts` 给一套推荐特效
+5. 在 `renderer/ui/sections.tsx` 的 `SHAPE_HINTS` 补一句说明
 6. 跑 `npm run check`：能力表测试会强制你分类，漏了会失败
 
 绘制器拿到的 `ShapeContext` 已包含所有需要的数据，**不要再传 `this`**。
@@ -78,11 +78,11 @@ tests/                    至少一条读写测试
 
 | 文件 | 行数 | 保留理由 |
 | --- | --- | --- |
-| SpectrumRenderer.ts | 1041 | 渲染编排 + 特效门控，拆开会让帧循环跨文件跳转 |
-| settings.ts | 835 | 类型 / 默认值 / 合并 / 常量同源，拆开反而增加查找成本 |
-| sections.tsx | 768 | 设置项表单，按分区拆过一轮后剩下的都是共用的 |
-| ParticleField.ts | 751 | 粒子池是单一数据结构，拆分要跨文件共享并行数组 |
-| Effects.ts | 585 | 各特效共享同一份 ctx 和时间基准 |
+| SpectrumRenderer.ts | 1362 | 渲染编排 + 特效门控，拆开会让帧循环跨文件跳转 |
+| settings.ts | 1211 | 类型 / 默认值 / 合并 / 常量同源，拆开反而增加查找成本 |
+| sections.tsx | 1201 | 设置项表单，按分区拆过一轮后剩下的都是共用的 |
+| ParticleField.ts | 1021 | 粒子池是单一数据结构，拆分要跨文件共享并行数组 |
+| Effects.ts | 735 | 各特效共享同一份 ctx 和时间基准 |
 
 判断标准不是行数，而是**「读这个功能要跳几个文件」**：
 一个概念散在 5 个文件里比一个 800 行文件更难维护。

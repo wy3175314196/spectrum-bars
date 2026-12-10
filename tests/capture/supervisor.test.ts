@@ -187,6 +187,32 @@ describe('CaptureSupervisor', () => {
     expect(supervisor.status().state).toBe('needs-gesture')
   })
 
+  it('并发的 start 串行执行，第二次会先关掉第一次的会话', async () => {
+    const { provider, supervisor } = setup()
+    const gate: { release: (() => void) | null } = { release: null }
+    provider.openImpl = async () => {
+      // 只有第一次 open 卡住，用来观察第二个 start 是否会插队
+      if (gate.release === null) {
+        await new Promise<void>(resolve => {
+          gate.release = resolve
+        })
+      }
+      return {} as AudioNode
+    }
+
+    const first = supervisor.start()
+    const second = supervisor.start()
+    await vi.advanceTimersByTimeAsync(0)
+    // 第一个还卡在 open：排队之后第二个不能插进来
+    expect(provider.openCalls).toBe(1)
+
+    gate.release?.()
+    await Promise.all([first, second])
+    expect(provider.openCalls).toBe(2)
+    expect(provider.closeCalls).toBe(1)
+    expect(supervisor.status().state).toBe('running')
+  })
+
   it('dispose 之后不再启动', async () => {
     const { provider, supervisor } = setup()
     supervisor.dispose()

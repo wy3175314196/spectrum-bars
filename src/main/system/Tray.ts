@@ -8,10 +8,17 @@ export interface TrayHandlers {
   mousePassthrough(): boolean
   /** 窗口是否处于锁定状态 */
   locked(): boolean
+  /** 渲染进程是否正在录屏 */
+  recording(): boolean
   toggleVisible(): void
   setAlwaysOnTop(on: boolean): void
   setMousePassthrough(on: boolean): void
   setLocked(on: boolean): void
+  /** 截一张当前画面（频谱 + 歌词） */
+  saveShot(): void
+  /** 开始或停止录屏 */
+  toggleRecording(): void
+  openExportFolder(): void
   openSettings(): void
   quit(): void
 }
@@ -99,6 +106,20 @@ export class AppTray {
         type: 'checkbox',
         checked: locked,
         click: item => this.handlers.setLocked(item.checked)
+      },
+      { type: 'separator' },
+      {
+        label: '保存截图',
+        click: () => this.handlers.saveShot()
+      },
+      {
+        // 录制状态由渲染进程上报：现建现弹读的是实时值
+        label: this.handlers.recording() ? '停止录制' : '开始录制（最长 60 秒）',
+        click: () => this.handlers.toggleRecording()
+      },
+      {
+        label: '打开导出目录',
+        click: () => this.handlers.openExportFolder()
       },
       { type: 'separator' },
       {

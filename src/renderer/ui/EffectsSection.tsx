@@ -48,6 +48,12 @@ export function EffectsSection({ settings, onPatch }: SectionProps) {
         onChange={v => onPatch({ appearance: { effects: { bloom: v } } })}
       />
       <SwitchField
+        label="整体柔光"
+        hint="整幅画面晕开一层光，柱子之间互相晕染（浅色背景自动跳过）"
+        checked={a.effects.glow}
+        onChange={v => onPatch({ appearance: { effects: { glow: v } } })}
+      />
+      <SwitchField
         label="峰值保持"
         hint={applyReason('peakHold', a.shape, '柱顶短暂停留的白色亮块')}
         checked={a.effects.peakHold}
@@ -148,6 +154,26 @@ export function EffectsSection({ settings, onPatch }: SectionProps) {
         value={tun.bloomBright}
         disabled={!a.effects.bloom || !applicable('bloom')}
         onChange={v => onPatch({ appearance: { effects: { tuning: { bloomBright: v } } } })}
+      />
+      <TuningSlider
+        label="柔光范围"
+        hint="整幅光晕晕开多大"
+        value={tun.glowSize}
+        disabled={!a.effects.glow}
+        onChange={v => onPatch({ appearance: { effects: { tuning: { glowSize: v } } } })}
+      />
+      <TuningSlider
+        label="鼓点冲击"
+        hint="命中鼓点时亮度与尺寸的额外抬升；0 等于不理会鼓点"
+        value={tun.beatStrength}
+        onChange={v => onPatch({ appearance: { effects: { tuning: { beatStrength: v } } } })}
+      />
+      <TuningSlider
+        label="柔光亮度"
+        hint="整幅光晕的明亮程度，鼓点会额外提亮"
+        value={tun.glowStrength}
+        disabled={!a.effects.glow}
+        onChange={v => onPatch({ appearance: { effects: { tuning: { glowStrength: v } } } })}
       />
       <TuningSlider
         label="峰值保持时长"

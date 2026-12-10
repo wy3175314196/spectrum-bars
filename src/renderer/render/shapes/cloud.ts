@@ -1,6 +1,10 @@
 import type { ShapePainter } from './ShapeContext'
 import { fract, TAU } from './utils'
 
+/** 方向数组提为模块常量：柱循环里每根柱新建一个数组就是每帧上千个短命对象 */
+const DIRS_MIRRORED = [1, -1] as const
+const DIRS_SINGLE = [1] as const
+
 /**
  * 云团形态：用确定性散点堆出体积感，像一团频谱形状的烟。
  * 点位用「频段序号 + 槽位」的确定性哈希，不能每帧取随机数，
@@ -12,6 +16,7 @@ export const paintCloud: ShapePainter = c => {
 
   ctx.fillStyle = color
   const SLOTS = 6
+  const dirs = mirrored ? DIRS_MIRRORED : DIRS_SINGLE
   for (let i = 0; i < n; i++) {
     const half = halfs[i]
     if (half < 1) continue
@@ -19,7 +24,6 @@ export const paintCloud: ShapePainter = c => {
     // 点数随能量增长：至少 1 个，最多 SLOTS 个
     const count = Math.max(1, Math.round(levels[i] * SLOTS))
     const spreadX = barWidth * 1.6 + half * 0.18
-    const dirs = mirrored ? [1, -1] : [1]
     for (let s = 0; s < count; s++) {
       // 确定性伪随机：同一槽位每帧位置一致
       const h1 = fract(Math.sin((i + 1) * 12.9898 + (s + 1) * 78.233) * 43758.5453)

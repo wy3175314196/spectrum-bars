@@ -7,6 +7,7 @@ import { LoopbackDisplayMediaProvider } from './capture/LoopbackDisplayMediaProv
 import { MockCaptureProvider } from './capture/MockCaptureProvider'
 import { NativeWasapiProvider } from './capture/NativeWasapiProvider'
 import { Engine } from './engine/Engine'
+import { CanvasExporter } from './export/CanvasExporter'
 import { SettingsStore, useSettings } from './state/settingsStore'
 import { backgroundStyle } from './ui/background'
 import { LyricsCanvas } from './ui/LyricsCanvas'
@@ -115,14 +116,56 @@ function SpectrumApp({
     return () => window.removeEventListener('pointerdown', handler)
   }, [status.state])
 
-  // 歌词：主进程每秒推一次媒体状态，这里只做订阅
+  // 歌词：主进程每 250ms 推一次媒体状态；lines 只在换文件时携带，缺省沿用上一份
   const [lyrics, setLyrics] = useState<LyricsPayload | null>(null)
-  useEffect(() => window.spectrum.lyrics.onState(setLyrics), [])
+  useEffect(
+    () =>
+      window.spectrum.lyrics.onState(payload => {
+        setLyrics(prev => (payload.lines === undefined && prev ? { ...payload, lines: prev.lines } : payload))
+      }),
+    []
+  )
 
   // 把引擎状态同步给主进程，独立设置窗口通过 IPC 查询它来显示柱数/采集状态
   useEffect(() => {
     window.spectrum.status.report(status)
   }, [status])
+
+  // 托盘菜单里的「保存截图 / 开始录制」：频谱与歌词两块画布合成后导出
+  useEffect(() => {
+    const layers = (): HTMLCanvasElement[] => {
+      const out: HTMLCanvasElement[] = []
+      const spectrum = canvasRef.current
+      if (spectrum) out.push(spectrum)
+      const lyrics = document.querySelector<HTMLCanvasElement>('canvas.lyrics-canvas')
+      if (lyrics) out.push(lyrics)
+      return out
+    }
+    const exporter = new CanvasExporter(
+      layers,
+      (data, ext) => window.spectrum.exporter.save(data, ext),
+      recording => window.spectrum.exporter.reportRecording(recording)
+    )
+    const offShot = window.spectrum.exporter.onShot(() => {
+      void exporter.snapshot().then(path => {
+        if (path) console.info(`[export] 截图已保存：${path}`)
+      })
+    })
+    const offRecord = window.spectrum.exporter.onRecordToggle(() => {
+      if (exporter.isRecording) {
+        void exporter.stopRecording().then(path => {
+          if (path) console.info(`[export] 录屏已保存：${path}`)
+        })
+      } else if (!exporter.startRecording()) {
+        console.warn('[export] 当前环境不支持录制')
+      }
+    })
+    return () => {
+      offShot()
+      offRecord()
+      exporter.dispose()
+    }
+  }, [])
 
   // 频谱窗口是纯展示的桌面部件：没有任何可点区域，也就不需要上报交互矩形。
   // 所有操作（设置、退出、锁定）都在托盘菜单里。

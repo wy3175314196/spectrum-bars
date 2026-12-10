@@ -1,5 +1,9 @@
 import type { ShapePainter } from './ShapeContext'
 
+/** 方向数组提为模块常量：柱循环里每根柱新建一个数组就是每帧上千个短命对象 */
+const DIRS_MIRRORED = [1, -1] as const
+const DIRS_SINGLE = [1] as const
+
 /**
  * 叉形形态：每根柱顶端分叉成两股，像枝桠。
  */
@@ -8,6 +12,7 @@ export const paintFork: ShapePainter = c => {
   const color = colorAt(0)
   ctx.strokeStyle = color
   ctx.lineCap = 'round'
+  const dirs = mirrored ? DIRS_MIRRORED : DIRS_SINGLE
   for (let i = 0; i < n; i++) {
     const half = halfs[i]
     if (half < 2) continue
@@ -16,7 +21,6 @@ export const paintFork: ShapePainter = c => {
     const spread = (0.32 + levels[i] * 0.75) * intensity
     const len = Math.max(4, barWidth * 2.6 + half * 0.16)
     ctx.lineWidth = Math.max(1, barWidth * 0.45)
-    const dirs = mirrored ? [1, -1] : [1]
     for (const dir of dirs) {
       const tipY = centerY - dir * half
       const sign = -dir

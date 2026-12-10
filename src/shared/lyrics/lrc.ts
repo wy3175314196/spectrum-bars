@@ -8,11 +8,22 @@
  *   [ar:歌手] [ti:标题] [offset:+500] 等元信息标签
  * 一行里多个时间戳（[00:10.00][00:20.00]副歌）会展开成多条。
  */
+export interface LyricWord {
+  /** 这个字（或词）开始的绝对时间，毫秒 */
+  time: number
+  text: string
+}
+
 export interface LyricLine {
   /** 起始时间，毫秒 */
   time: number
   /** 歌词文本；空串表示间奏 */
   text: string
+  /**
+   * 逐字时间轴；只有带 `<mm:ss.xx>` 标记的歌词才有（酷狗 KRC 转出来的）。
+   * 没有时渲染层按整行时长均分。
+   */
+  words?: LyricWord[]
 }
 
 export interface LyricMeta {
@@ -28,6 +39,8 @@ export interface LyricDoc {
 }
 
 const TIME_TAG = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g
+/** 逐字标记：<mm:ss.xx>，酷狗 KRC 转成 LRC 时带的就是这个 */
+const WORD_TAG = /<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>/g
 const META_TAG = /^\[(ti|ar|al|by|offset):(.*)\]$/
 
 /** 把 mm:ss.xx 转成毫秒；小数部分按位数解释（.5 = 500ms，.50 = 500ms） */
@@ -85,15 +98,42 @@ export function parseLrc(source: string): LyricDoc {
     }
     if (times.length === 0) continue
 
-    const text = line.replace(TIME_TAG, '').trim()
+    const words = parseWords(line)
+    const text = line.replace(TIME_TAG, '').replace(WORD_TAG, '').trim()
     // 制作信息不当歌词：中文 LRC 常把它们写成带时间戳的正文行
     if (CREDIT_PATTERN.test(text)) continue
-    for (const time of times) lines.push({ time, text })
+    for (const time of times) lines.push(words ? { time, text, words } : { time, text })
   }
 
   // 按时间排序，LRC 里顺序不保证
   lines.sort((a, b) => a.time - b.time)
   return { lines, meta }
+}
+
+/**
+ * 解析行内的逐字标记 `<mm:ss.xx>字`。
+ *
+ * 每个标记管它后面到下一个标记之间的文字；没有标记时返回 undefined，
+ * 渲染层据此决定用逐字时间轴还是整行均分。
+ */
+function parseWords(line: string): LyricWord[] | undefined {
+  WORD_TAG.lastIndex = 0
+  const marks: Array<{ time: number; start: number; end: number }> = []
+  let match: RegExpExecArray | null = WORD_TAG.exec(line)
+  while (match !== null) {
+    const ms = toMs(match[1], match[2], match[3])
+    if (Number.isFinite(ms)) marks.push({ time: ms, start: match.index, end: match.index + match[0].length })
+    match = WORD_TAG.exec(line)
+  }
+  if (marks.length === 0) return undefined
+  const words: LyricWord[] = []
+  for (let i = 0; i < marks.length; i++) {
+    const from = marks[i].end
+    const to = i + 1 < marks.length ? marks[i + 1].start : line.length
+    const text = line.slice(from, to)
+    if (text) words.push({ time: marks[i].time, text })
+  }
+  return words.length > 0 ? words : undefined
 }
 
 /**

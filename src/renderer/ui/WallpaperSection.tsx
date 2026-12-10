@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { WallpaperEntry } from '../../shared/ipc'
-import { LIMITS } from '../../shared/settings'
+import { DEFAULT_SETTINGS, LIMITS, STAGE_BACKGROUND_LABELS, STAGE_BACKGROUNDS } from '../../shared/settings'
+import { themeAppearance } from '../../shared/themes'
+import { SelectField } from './controls/Fields'
 import { Slider } from './controls/Slider'
 import type { SectionProps } from './sections'
 import { SectionHead } from './sections'
@@ -62,9 +64,40 @@ export function WallpaperSection({ settings, onPatch }: SectionProps) {
     <section className="section">
       <SectionHead
         title="壁纸"
-        onReset={() => onPatch({ appearance: { background: { imageOpacity: 1 } } })}
+        onReset={() =>
+          onPatch({
+            appearance: {
+              // 套了主题就回到那套主题的背景，否则回到出厂（无背景 = 完全透明）
+              background: {
+                ...(themeAppearance(settings.appearance.theme)?.background ??
+                  DEFAULT_SETTINGS.appearance.background),
+                customImage: null
+              }
+            }
+          })
+        }
       />
 
+      <div className="section__sub">舞台背景</div>
+      <SelectField
+        label="舞台背景"
+        value={bg.stage}
+        options={STAGE_BACKGROUNDS.map(id => ({ value: id, label: STAGE_BACKGROUND_LABELS[id] }))}
+        hint="选「无（完全透明）」就只在桌面上留频谱与歌词，背景完全透出壁纸"
+        onChange={v => onPatch({ appearance: { background: { stage: v } } })}
+      />
+      <Slider
+        label="舞台不透明度"
+        value={Math.round(bg.stageOpacity * 100)}
+        min={LIMITS.backgroundOpacity.min * 100}
+        max={LIMITS.backgroundOpacity.max * 100}
+        step={1}
+        display={`${Math.round(bg.stageOpacity * 100)}%`}
+        disabled={bg.stage === 'none'}
+        onChange={v => onPatch({ appearance: { background: { stageOpacity: v / 100 } } })}
+      />
+
+      <div className="section__sub">自定义壁纸</div>
       <div className="wallpaper-grid">
         {/* 无壁纸：显式给一个「透明」选项，比"删光所有图"更直观 */}
         <button
@@ -89,7 +122,7 @@ export function WallpaperSection({ settings, onPatch }: SectionProps) {
               onClick={() => select(entry)}
               title={entry.name}
             >
-              <img className="wallpaper-thumb__img" src={entry.dataUrl} alt={entry.name} />
+              <img className="wallpaper-thumb__img" src={entry.thumbUrl} alt={entry.name} />
             </button>
             <button
               type="button"

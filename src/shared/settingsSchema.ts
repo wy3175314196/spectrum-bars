@@ -1,6 +1,6 @@
 import { z } from 'zod'
 import { FFT_SIZES, FPS_LIMITS } from './constants'
-import type { AppSettings } from './settings'
+import type { AppSettings, PresetEntry } from './settings'
 import {
   BACKGROUND_MODES,
   BAR_STYLES,
@@ -8,6 +8,7 @@ import {
   LAYOUT_MODES,
   LIMITS,
   PALETTE_IDS,
+  PRESET_LIMITS,
   SPECTRUM_SHAPES,
   STAGE_BACKGROUNDS,
   STOP_LIMITS,
@@ -37,6 +38,8 @@ const appearanceSchema = z
   .object({
     theme: z.enum(THEME_IDS).nullable().catch(null),
     shape: z.enum(SPECTRUM_SHAPES).catch(d.appearance.shape),
+    shape2: z.union([z.enum(SPECTRUM_SHAPES), z.literal('none')]).catch(d.appearance.shape2),
+    shape2Opacity: num(d.appearance.shape2Opacity, 0, 1),
     barStyle: z.enum(BAR_STYLES).catch(d.appearance.barStyle),
     layoutMode: z.enum(LAYOUT_MODES).catch(d.appearance.layoutMode),
     mirror: bool(d.appearance.mirror),
@@ -124,6 +127,7 @@ const appearanceSchema = z
         ripple: bool(d.appearance.effects.ripple),
         verticalGradient: bool(d.appearance.effects.verticalGradient),
         bounce: bool(d.appearance.effects.bounce),
+        glow: bool(d.appearance.effects.glow),
         // 细调统一 0..3。逐项过滤而不是整块 .catch：
         // 一个坏值不该把用户调好的其它项全清掉。
         tuning: z
@@ -144,6 +148,41 @@ const appearanceSchema = z
       .catch(d.appearance.effects)
   })
   .catch(d.appearance)
+
+/** 单条预设：外观整体复用 appearanceSchema，坏字段逐项回落而不是整条作废 */
+const presetEntrySchema = z.object({
+  id: z.string().catch(''),
+  name: z.string().max(PRESET_LIMITS.nameMax).catch('未命名预设'),
+  appearance: appearanceSchema
+})
+
+/**
+ * 逐条校验预设列表：坏条目丢掉，好条目保留。
+ *
+ * 整块 .catch 会让用户存的几套预设因为一条脏数据一次性全丢，
+ * 导入外部文件时尤其容易碰到半截数据。
+ */
+function sanitizePresetList(input: unknown): PresetEntry[] {
+  if (!Array.isArray(input)) return []
+  const out: PresetEntry[] = []
+  for (const item of input) {
+    if (out.length >= PRESET_LIMITS.listMax) break
+    const parsed = presetEntrySchema.safeParse(item)
+    if (!parsed.success) continue
+    const data = parsed.data
+    if (typeof data.id !== 'string' || data.id.length === 0) continue
+    out.push({ id: data.id, name: data.name, appearance: data.appearance })
+  }
+  return out
+}
+
+const presetsSchema = z
+  .object({
+    list: z.unknown().transform(sanitizePresetList).catch([]),
+    activeId: z.string().nullable().catch(null),
+    custom: appearanceSchema.nullable().catch(null)
+  })
+  .catch(d.presets)
 
 const audioSchema = z
   .object({
@@ -186,7 +225,9 @@ const systemSchema = z
     locked: bool(d.system.locked),
     autoDegrade: bool(d.system.autoDegrade),
     fillRatio: num(d.system.fillRatio, LIMITS.fillRatio.min, LIMITS.fillRatio.max),
-    settingsOpacity: num(d.system.settingsOpacity, LIMITS.settingsOpacity.min, LIMITS.settingsOpacity.max)
+    settingsOpacity: num(d.system.settingsOpacity, LIMITS.settingsOpacity.min, LIMITS.settingsOpacity.max),
+    // 屏幕 id 是 Electron 给的整数；null 表示主屏
+    displayId: z.number().int().nullable().catch(d.system.displayId)
   })
   .catch(d.system)
 
@@ -223,6 +264,9 @@ const lyricsSchema = z
     plateColor: hex(d.lyrics.plateColor),
     plateRadius: num(d.lyrics.plateRadius, 0, 40),
     breathe: num(d.lyrics.breathe, 0, 0.2),
+    colorDrift: num(d.lyrics.colorDrift, LIMITS.lyricColorDrift.min, LIMITS.lyricColorDrift.max),
+    online: bool(d.lyrics.online),
+    kugouSync: bool(d.lyrics.kugouSync),
     shadow: num(d.lyrics.shadow, 0, 100),
     plate: num(d.lyrics.plate, 0, 100),
     overrides: z.record(z.string(), z.string()).catch({}),
@@ -255,12 +299,52 @@ const settingsSchema = z
     appearance: appearanceSchema,
     audio: audioSchema,
     system: systemSchema,
-    lyrics: lyricsSchema
+    lyrics: lyricsSchema,
+    presets: presetsSchema
   })
   .catch(DEFAULT_SETTINGS)
 
-/** 把任意输入收敛成一份合法设置；返回类型标注同时保证 schema 与 AppSettings 一致 */
-export function parseSettings(raw: unknown): AppSettings {
+/**
+ * 不校验预设的版本：预设列表是整份设置里最贵的部分
+ * （每条预设都要完整跑一遍外观 schema，最多 24 条 + 一份 custom），
+ * 而拖滑块产生的 patch 几乎不会碰它。
+ */
+const settingsLiteSchema = z
+  .object({
+    version: z.literal(1).catch(1),
+    appearance: appearanceSchema,
+    audio: audioSchema,
+    system: systemSchema,
+    lyrics: lyricsSchema,
+    presets: z.unknown()
+  })
+  .catch(DEFAULT_SETTINGS)
+
+/**
+ * 解析导入的预设文件。
+ *
+ * 接受两种形状：{ presets: [...] } 或直接就是一个数组。
+ * 不合法的部分逐项过滤，最坏情况返回空数组而不是抛错 ——
+ * 导入失败时界面只要提示「没读到预设」即可。
+ */
+export function parsePresetFile(raw: unknown): PresetEntry[] {
+  if (Array.isArray(raw)) return sanitizePresetList(raw)
+  if (typeof raw === 'object' && raw !== null) {
+    return sanitizePresetList((raw as { presets?: unknown }).presets)
+  }
+  return []
+}
+
+/**
+ * 把任意输入收敛成一份合法设置；返回类型标注同时保证 schema 与 AppSettings 一致。
+ *
+ * `presets` 传入时直接沿用这一份，不再重跑预设校验（调用方手里那份已经是校验过的）。
+ */
+export function parseSettings(raw: unknown, presets?: AppSettings['presets']): AppSettings {
+  if (presets) {
+    const { presets: _ignored, ...rest } = settingsLiteSchema.parse(raw)
+    return { ...rest, presets }
+  }
   return settingsSchema.parse(raw)
 }
 

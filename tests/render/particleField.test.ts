@@ -7,14 +7,29 @@ function seq(values: number[]): () => number {
   return () => values[i++ % values.length]
 }
 
+/** 分布均匀的伪随机源：seq 的循环太规整，会让「按权重选型」永远落在同一档 */
+function lcg(seed = 12345): () => number {
+  let s = seed >>> 0
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0
+    return s / 4294967296
+  }
+}
+
 const CENTER = 200
 const BAR_W = 8
 /** 4 根柱：序号 0 属低频、1~2 属中频、3 属高频（按 15%/75% 分段） */
 const X = new Float32Array([0, 20, 40, 60])
 const MAX_HALF = 206
 
-function emitOnce(f: ParticleField, half: Float32Array, n = 4, dt = 1 / 60): void {
-  f.emitBars(X, half, n, MAX_HALF, CENTER, BAR_W, dt, seq([0.5, 0.3, 0.7, 0.4]), true)
+function emitOnce(
+  f: ParticleField,
+  half: Float32Array,
+  n = 4,
+  dt = 1 / 60,
+  rand = seq([0.5, 0.3, 0.7, 0.4])
+): void {
+  f.emitBars(X, half, n, MAX_HALF, CENTER, BAR_W, dt, rand, true)
 }
 
 describe('ParticleField 发射', () => {
@@ -86,24 +101,29 @@ describe('ParticleField 发射', () => {
   })
 })
 
-describe('ParticleField 分频段选型', () => {
-  it('低频柱产出低频火花，高频柱产出高频星尘', () => {
+describe('ParticleField 粒子种类随机', () => {
+  it('单根低频柱也能产出全部三种主体粒子', () => {
     const f = new ParticleField({ max: 512, threshold: 0.02, rate: 4 })
-    // 只让第 0 根（低频）和第 3 根（高频）有能量
-    const half = new Float32Array([150, 0, 0, 150])
-    for (let i = 0; i < 40; i++) emitOnce(f, half)
+    // 只有第 0 根（低频）有能量
+    const half = new Float32Array([150, 0, 0, 0])
+    const rand = lcg(7)
+    for (let i = 0; i < 120; i++) emitOnce(f, half, 4, 1 / 60, rand)
     expect(f.countKind(KIND.bass)).toBeGreaterThan(0)
+    expect(f.countKind(KIND.mid)).toBeGreaterThan(0)
     expect(f.countKind(KIND.treble)).toBeGreaterThan(0)
   })
 
-  it('中频柱产出中频余烬', () => {
+  it('单根高频柱同样三种都有', () => {
     const f = new ParticleField({ max: 512, threshold: 0.02, rate: 4 })
-    const half = new Float32Array([0, 150, 150, 0])
-    for (let i = 0; i < 40; i++) emitOnce(f, half)
+    const half = new Float32Array([0, 0, 0, 150])
+    const rand = lcg(11)
+    for (let i = 0; i < 120; i++) emitOnce(f, half, 4, 1 / 60, rand)
+    expect(f.countKind(KIND.bass)).toBeGreaterThan(0)
     expect(f.countKind(KIND.mid)).toBeGreaterThan(0)
+    expect(f.countKind(KIND.treble)).toBeGreaterThan(0)
   })
 
-  it('环形发射同样按频段选型', () => {
+  it('环形发射同样随机选型', () => {
     const f = new ParticleField({ max: 512, threshold: 0.02, rate: 4 })
     const n = 4
     const px = new Float32Array([100, 100, 100, 100])
@@ -111,12 +131,21 @@ describe('ParticleField 分频段选型', () => {
     const dx = new Float32Array([1, 1, 1, 1])
     const dy = new Float32Array([0, 0, 0, 0])
     const levels = new Float32Array([150, 150, 150, 150])
-    for (let i = 0; i < 40; i++) {
-      f.emitRadialBars(px, py, dx, dy, levels, n, 1 / 60, seq([0.5, 0.3, 0.7]))
+    const rand = lcg(23)
+    for (let i = 0; i < 120; i++) {
+      f.emitRadialBars(px, py, dx, dy, levels, n, 1 / 60, rand)
     }
     expect(f.countKind(KIND.bass)).toBeGreaterThan(0)
     expect(f.countKind(KIND.mid)).toBeGreaterThan(0)
     expect(f.countKind(KIND.treble)).toBeGreaterThan(0)
+  })
+
+  it('节拍爆点可以出现在任意频段', () => {
+    const f = new ParticleField({ max: 512, threshold: 0.02, rate: 1 })
+    // 只有高频柱有能量：爆点仍然应该出现
+    const half = new Float32Array([0, 0, 0, 180])
+    f.emitBurst(X, half, 4, MAX_HALF, CENTER, BAR_W, seq([0.5]), 1)
+    expect(f.countKind(KIND.burst)).toBeGreaterThan(0)
   })
 })
 
@@ -153,19 +182,26 @@ describe('ParticleField 音频力场', () => {
   })
 
   it('情绪回落时粒子向出生点回吸', () => {
-    const f = new ParticleField({ max: 64, threshold: 0.02, rate: 2 })
-    emitOnce(f, new Float32Array([150, 150, 150, 150]))
-    // 先让它跑远
-    f.setBands(0, 0, 0, 1)
-    for (let i = 0; i < 40; i++) f.step(1 / 60)
-    const far = f.peek(0)
-    const distFar = Math.hypot(far.x - far.originX, far.y - far.originY)
-    // 情绪回落后应向出生点收敛
-    f.setBands(0, 0, 0, 0)
-    for (let i = 0; i < 40; i++) f.step(1 / 60)
-    const near = f.peek(0)
-    const distNear = Math.hypot(near.x - near.originX, near.y - near.originY)
-    expect(distNear).toBeLessThan(distFar)
+    // 两个场同起点、同样本，只差情绪：唯一变量就是回吸力
+    const free = new ParticleField({ max: 64, threshold: 0.02, rate: 2 })
+    const pulled = new ParticleField({ max: 64, threshold: 0.02, rate: 2 })
+    // 去掉重力，只看回吸本身；种类固定成寿命最长的中频余烬，保证跑完还活着
+    free.setConfig({ gravityMul: 0 })
+    pulled.setConfig({ gravityMul: 0 })
+    emitOnce(free, new Float32Array([150, 150, 150, 150]), 4, 1 / 60, seq([0.5]))
+    emitOnce(pulled, new Float32Array([150, 150, 150, 150]), 4, 1 / 60, seq([0.5]))
+    free.setBands(0, 0, 0, 1)
+    pulled.setBands(0, 0, 0, 0)
+    for (let i = 0; i < 40; i++) {
+      free.step(1 / 60)
+      pulled.step(1 / 60)
+    }
+    const a = free.peek(0)
+    const b = pulled.peek(0)
+    expect(b.life).toBeGreaterThan(0)
+    const distFree = Math.hypot(a.x - a.originX, a.y - a.originY)
+    const distPulled = Math.hypot(b.x - b.originX, b.y - b.originY)
+    expect(distPulled).toBeLessThan(distFree)
   })
 })
 
@@ -176,7 +212,7 @@ describe('ParticleField 稳定性', () => {
     expect(f.countKind(KIND.ambient)).toBeGreaterThan(0)
   })
 
-  it('节拍爆点只在低频段产生', () => {
+  it('节拍爆点按能量挑柱产生', () => {
     const f = new ParticleField({ max: 256, threshold: 0.02, rate: 1 })
     const half = new Float32Array([150, 150, 150, 150])
     for (let i = 0; i < 20; i++) {

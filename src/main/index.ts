@@ -1,5 +1,6 @@
 import { existsSync, writeFileSync } from 'node:fs'
-import { app, dialog, ipcMain, shell } from 'electron'
+import { join } from 'node:path'
+import { app, dialog, ipcMain, Notification, screen, shell } from 'electron'
 import type { LyricsPayload } from '../shared/ipc'
 import { IPC } from '../shared/ipc'
 import { findCurrentLine } from '../shared/lyrics/lrc'
@@ -8,20 +9,29 @@ import { registerLoopbackSession } from './capture/LoopbackSession'
 import { NativeLoopback } from './capture/NativeLoopback'
 import { registerSystemIpc } from './ipc/register'
 import { initLogs, listLogs, logLine, logsDir, teeConsole } from './logging'
+import { registerPresetsIpc } from './settings/presetsIpc'
 import { SettingsRepository } from './settings/SettingsRepository'
 import { registerSettingsIpc } from './settings/settingsIpc'
 import { isLockStale, killStaleInstances } from './singleInstance'
 import { shouldRevealOnSecondInstance } from './startup'
 import { AutoLaunch } from './system/AutoLaunch'
+import { exportDir, saveExport } from './system/Export'
+import {
+  findExistingLyricFile,
+  importKugouLyrics,
+  syncKugouSong,
+  watchKugouLyrics
+} from './system/KugouLyrics'
 import {
   findLyricFile,
   listLyricCandidates,
-  loadLyrics,
+  loadLyricsFromFile,
   lyricsDir,
   MediaWatcher,
   migrateLegacyLyrics,
   songKey
 } from './system/MediaWatcher'
+import { fetchLyrics } from './system/OnlineLyrics'
 import { registerPowerEvents } from './system/PowerEvents'
 import { AppTray } from './system/Tray'
 import { addWallpaper, listWallpapers, readWallpaper, removeWallpaper } from './system/Wallpaper'
@@ -92,8 +102,9 @@ function bootstrap(): void {
   app.setAppUserModelId('com.spectrumbars.app')
 
   // 以系统实际状态为准，避免用户在任务管理器里禁用自启后开关仍显示为开
-  const actual = autoLaunch.isEnabled()
-  if (actual !== settings.get().system.autoLaunch) settings.patch({ system: { autoLaunch: actual } })
+  void autoLaunch.isEnabled().then(actual => {
+    if (actual !== settings.get().system.autoLaunch) settings.patch({ system: { autoLaunch: actual } })
+  })
 
   registerLoopbackSession()
   ipcMain.handle(IPC.appInfo, () => ({
@@ -111,14 +122,26 @@ function bootstrap(): void {
     alwaysOnTop: initial.system.alwaysOnTop,
     mousePassthrough: initial.system.mousePassthrough,
     locked: initial.system.locked,
-    fillRatio: initial.system.fillRatio
+    displayId: initial.system.displayId
   })
 
   const window = mainWindow
 
-  registerSettingsIpc(settings, autoLaunch, window)
-  registerSystemIpc(window, new NativeLoopback())
+  registerSettingsIpc(settings, autoLaunch)
+  registerPresetsIpc(settings)
+  const native = new NativeLoopback()
+  registerSystemIpc(window, native)
   registerPowerEvents(window)
+
+  // 设置面板要列出屏幕让用户选「频谱铺在哪块屏」
+  ipcMain.handle(IPC.systemDisplays, () => {
+    const primary = screen.getPrimaryDisplay()
+    return screen.getAllDisplays().map((display, index) => ({
+      id: display.id,
+      label: `屏幕 ${index + 1} · ${display.bounds.width}×${display.bounds.height}${display.id === primary.id ? '（主屏）' : ''}`,
+      isPrimary: display.id === primary.id
+    }))
+  })
 
   // 歌词：主进程轮询 SMTC 拿播放位置，按歌名匹配本地 LRC，再推给渲染进程
   /*
@@ -135,8 +158,98 @@ function bootstrap(): void {
   let latestStatus: EngineStatus | null = null
   let fallbackStartAt = 0
   let fallbackPlaying = false
+  /** 上一次推给渲染进程的歌词对象；同一个对象不重发 lines */
+  let lastSentLyrics: { doc: { lines: unknown }; file: string } | null = null
+
+  const fakeLyrics = process.env.SPECTRUM_FAKE_LYRICS === '1'
+  /*
+   * 在线歌词：本地找不到时才去酷狗查一次，下载到的存进本地歌词目录。
+   *
+   * 同一首歌 10 分钟内不重试 —— 接口是非官方的，失败了反复打过去只会更糟；
+   * 成功下载的文件会留在本地，之后走本地匹配，不再联网。
+   */
+  const onlineTried = new Map<string, number>()
+  const ONLINE_RETRY_MS = 10 * 60 * 1000
+  const safeFileName = (value: string): string => value.replace(/[/:*?"<>|]/g, '_').trim()
+  const tryOnlineLyrics = async (title: string, artist: string, durationMs: number): Promise<void> => {
+    const key = songKey(title, artist)
+    const last = onlineTried.get(key)
+    if (last !== undefined && Date.now() - last < ONLINE_RETRY_MS) return
+    onlineTried.set(key, Date.now())
+    try {
+      const label = artist ? `${artist} - ${title}` : title
+      // 本地已经有同一首歌（只是歌手写法不同）就别再下一份，否则会多出一个文件
+      if (findExistingLyricFile(lyricsDir(), label)) return
+      const text = await fetchLyrics(title, artist, durationMs)
+      if (!text) return
+      const file = join(lyricsDir(), `${safeFileName(label)}.lrc`)
+      writeFileSync(file, text, 'utf8')
+      logLine('lyrics', `在线下载歌词 → ${file}`)
+      // 让下一轮轮询重新匹配：下载到的文件按「歌手 - 歌名」命名，评分最高
+      media.reloadLyrics()
+    } catch (err) {
+      console.warn('[lyrics] 在线获取歌词失败', err)
+    }
+  }
+
+  /*
+   * 酷狗本地歌词同步：开启后先做一次全量导入，再常驻监听新下载的歌词。
+   *
+   * 酷狗是播放之后才把歌词下到缓存里的，所以除了监听，换歌时还会立刻查一次，
+   * 已经缓存过的歌不用等监听器的防抖。
+   */
+  let kugouStop: (() => void) | null = null
+  let kugouImporting = false
+  const kugouSongTried = new Map<string, number>()
+  const KUGOU_SONG_RETRY_MS = 5000
+  const trySyncKugouSong = (title: string, artist: string): void => {
+    const key = songKey(title, artist)
+    const last = kugouSongTried.get(key)
+    if (last !== undefined && Date.now() - last < KUGOU_SONG_RETRY_MS) return
+    kugouSongTried.set(key, Date.now())
+    // 覆盖模式：本地那份可能是之前在线接口写进来的同名歌曲
+    if (syncKugouSong(title, artist, lyricsDir())) {
+      logLine('lyrics', `酷狗歌词已同步：${artist ? `${artist} - ` : ''}${title}`)
+      media.reloadLyrics()
+    }
+  }
+  const applyKugouSync = (enabled: boolean): void => {
+    if (!enabled) {
+      kugouStop?.()
+      kugouStop = null
+      return
+    }
+    if (kugouStop) return
+    const target = lyricsDir()
+    if (!kugouImporting) {
+      kugouImporting = true
+      void importKugouLyrics(target)
+        .then(stats => {
+          logLine(
+            'lyrics',
+            `酷狗歌词全量导入：新增 ${stats.imported}，已存在 ${stats.skipped}，失败 ${stats.failed}`
+          )
+          media.reloadLyrics()
+        })
+        .catch((err: unknown) => console.warn('[lyrics] 酷狗歌词导入失败', err))
+        .finally(() => {
+          kugouImporting = false
+        })
+    }
+    kugouStop = watchKugouLyrics(target, file => {
+      logLine('lyrics', `酷狗新歌词已导入：${file}`)
+      media.reloadLyrics()
+    })
+  }
 
   const media = new MediaWatcher((state, lyrics) => {
+    // 假歌词调试时不能让真实探测的推送（没有媒体，active=false）把演示内容冲掉：
+    // 两条流都按 250ms 推，交替覆盖会让歌词画布一直在清屏与绘制之间闪
+    if (fakeLyrics) return
+    if (!lyrics && state.active && state.title) {
+      if (settings.get().lyrics.kugouSync) trySyncKugouSong(state.title, state.artist)
+      if (settings.get().lyrics.online) void tryOnlineLyrics(state.title, state.artist, state.durationMs)
+    }
     let active = state.active
     let status = state.status
     let positionMs = state.positionMs
@@ -159,6 +272,16 @@ function bootstrap(): void {
       }
     }
 
+    /*
+     * 歌词行只在换文件时重发。
+     *
+     * 媒体状态每 250ms 推一次，而一份歌词动辄上百行：
+     * 每次都把整份 lines 结构化克隆过去，既白占 IPC，也让渲染进程反复重建。
+     * MediaWatcher 命中缓存时返回的是同一个对象，据此判断「有没有变」。
+     */
+    const lyricsChanged = lyrics !== lastSentLyrics
+    lastSentLyrics = lyrics
+
     const payload: LyricsPayload = {
       active,
       title: state.title,
@@ -171,7 +294,7 @@ function bootstrap(): void {
       offsetMs:
         settings.get().lyrics.offsetOverrides[songKey(state.title, state.artist)] ??
         settings.get().lyrics.offsetMs,
-      lines: lyrics ? lyrics.doc.lines : null,
+      lines: lyrics ? (lyricsChanged ? lyrics.doc.lines : undefined) : null,
       file: lyrics ? lyrics.file : null
     }
     if (lastActiveState !== state.active) {
@@ -179,14 +302,14 @@ function bootstrap(): void {
       lastActiveState = state.active
     }
     if (process.env.SPECTRUM_DEBUG === '1') {
-      // 探测现在每 400ms 一次，逐次打日志会把文件刷爆；
+      // 探测每 250ms 一次，逐次打日志会把文件刷爆；
       // 状态推送照旧，只把"写日志"节流到每秒一次。
       const now = Date.now()
       if (now - lastLyricsLogAt >= 1000) {
         lastLyricsLogAt = now
         console.info(
           `[lyrics] active=${active} play=${status} smtc=${state.smtc} src=${state.source || '-'} title="${state.title}" pos=${(positionMs / 1000).toFixed(1)}s ` +
-            `lines=${payload.lines ? payload.lines.length : 0} file=${payload.file ? 'yes' : 'no'} energy=${(latestStatus?.energy ?? 0).toFixed(2)}`
+            `lines=${lyrics ? lyrics.doc.lines.length : 0} file=${payload.file ? 'yes' : 'no'} energy=${(latestStatus?.energy ?? 0).toFixed(2)}`
         )
       }
     }
@@ -203,7 +326,7 @@ function bootstrap(): void {
    *
    * 默认关闭，不影响正常使用。
    */
-  if (process.env.SPECTRUM_FAKE_LYRICS === '1') {
+  if (fakeLyrics) {
     const DEMO = [
       '夜色落在窗台上',
       '风把旧梦吹得很轻',
@@ -333,12 +456,10 @@ function bootstrap(): void {
     const current = findLyricFile(state.title, state.artist, cfg.searchDirs, cfg.overrides)
     // 预览当前应该显示的那一句：不用挪开设置窗口就能确认歌词是否在工作
     let line: string | null = null
-    if (current) {
-      const loaded = loadLyrics(state.title, state.artist, cfg.searchDirs, cfg.overrides)
-      if (loaded) {
-        const idx = findCurrentLine(loaded.doc.lines, state.positionMs + cfg.offsetMs)
-        line = idx >= 0 ? loaded.doc.lines[idx].text : null
-      }
+    const loaded = loadLyricsFromFile(current)
+    if (loaded) {
+      const idx = findCurrentLine(loaded.doc.lines, state.positionMs + cfg.offsetMs)
+      line = idx >= 0 ? loaded.doc.lines[idx].text : null
     }
     return {
       title: state.title,
@@ -458,24 +579,60 @@ function bootstrap(): void {
   })
 
   // 抽屉里的开关与托盘菜单改的是同一份设置，主进程据此同步窗口
+  // 只对真正变化的项发原生调用：置顶/穿透/锁定每次都会重放一遍系统窗口 API
+  // （含 setFocusable），拖任意滑块都重放会打断主窗口焦点，也白占主线程
+  let lastAlwaysOnTop = settings.get().system.alwaysOnTop
+  let lastMousePassthrough = settings.get().system.mousePassthrough
+  let lastLocked = settings.get().system.locked
   let lastSettingsOpacity = settings.get().system.settingsOpacity
-  let lastFillRatio = settings.get().system.fillRatio
+  let lastDisplayId = settings.get().system.displayId
   settings.onChange(next => {
-    // 临时诊断：记录设置窗口透明度的每次变化，确认是谁在改写这个值
+    if (next.system.alwaysOnTop !== lastAlwaysOnTop) {
+      lastAlwaysOnTop = next.system.alwaysOnTop
+      window.setAlwaysOnTop(next.system.alwaysOnTop)
+    }
+    if (next.system.mousePassthrough !== lastMousePassthrough) {
+      lastMousePassthrough = next.system.mousePassthrough
+      window.setMousePassthrough(next.system.mousePassthrough)
+    }
+    if (next.system.locked !== lastLocked) {
+      lastLocked = next.system.locked
+      window.setLocked(next.system.locked)
+    }
     if (next.system.settingsOpacity !== lastSettingsOpacity) {
-      logLine('settings', `settingsOpacity ${lastSettingsOpacity} -> ${next.system.settingsOpacity}`)
       lastSettingsOpacity = next.system.settingsOpacity
+      settingsWindow.setOpacity(next.system.settingsOpacity)
     }
-    window.setAlwaysOnTop(next.system.alwaysOnTop)
-    window.setMousePassthrough(next.system.mousePassthrough)
-    window.setLocked(next.system.locked)
-    // 比例变化要立刻重排窗口：用户拖滑块时能直接看到
-    if (next.system.fillRatio !== lastFillRatio) {
-      lastFillRatio = next.system.fillRatio
-      window.setFillRatio(next.system.fillRatio)
+    if (next.system.displayId !== lastDisplayId) {
+      lastDisplayId = next.system.displayId
+      window.setDisplay(next.system.displayId)
     }
-    settingsWindow.setOpacity(next.system.settingsOpacity)
     media.configureLyrics(next.lyrics.searchDirs, next.lyrics.overrides)
+    if (next.lyrics.kugouSync !== lastKugouSync) {
+      lastKugouSync = next.lyrics.kugouSync
+      applyKugouSync(next.lyrics.kugouSync)
+    }
+  })
+  // 启动时按当前设置决定要不要开同步
+  let lastKugouSync = false
+  applyKugouSync(settings.get().lyrics.kugouSync)
+  lastKugouSync = settings.get().lyrics.kugouSync
+
+  // 导出：渲染进程把截图/录屏数据交回来落盘，录制状态由渲染进程上报
+  let recording = false
+  ipcMain.on(IPC.exportRecording, (_event, value: unknown) => {
+    recording = value === true
+  })
+  ipcMain.handle(IPC.exportSave, (_event, data: unknown, ext: unknown) => {
+    const file = saveExport(data, ext)
+    if (!file) return null
+    logLine('export', `已保存 ${file}`)
+    if (Notification.isSupported()) {
+      const toast = new Notification({ title: '频谱条', body: `已保存到 ${file}` })
+      toast.on('click', () => shell.showItemInFolder(file))
+      toast.show()
+    }
+    return file
   })
 
   tray = new AppTray({
@@ -483,10 +640,14 @@ function bootstrap(): void {
     alwaysOnTop: () => settings.get().system.alwaysOnTop,
     mousePassthrough: () => settings.get().system.mousePassthrough,
     locked: () => settings.get().system.locked,
+    recording: () => recording,
     toggleVisible: () => window.toggleVisible(),
     setAlwaysOnTop: on => void settings.patch({ system: { alwaysOnTop: on } }),
     setMousePassthrough: on => void settings.patch({ system: { mousePassthrough: on } }),
     setLocked: on => void settings.patch({ system: { locked: on } }),
+    saveShot: () => window.send(IPC.exportShot),
+    toggleRecording: () => window.send(IPC.exportRecordToggle),
+    openExportFolder: () => void shell.openPath(exportDir()),
     openSettings: () => {
       // 设置已经是独立窗口，不需要动主窗口的锁定状态：
       // 主窗口即使 focusable=false、处于锁定，设置窗口也能正常获得焦点。
@@ -511,6 +672,8 @@ function bootstrap(): void {
     // 常驻探测进程必须显式结束：它是独立子进程，
     // 主进程退出后 Windows 不会替我们回收，会留下一个 powershell.exe。
     media.stop()
+    // 侧车是独立子进程，主进程退出后 Windows 不会替我们回收
+    native.stop()
     settings.flush()
     tray?.destroy()
     settingsWindow.destroy()
@@ -563,15 +726,46 @@ function scheduleSmokeShot(window: MainWindow, settingsWin: SettingsWindow): voi
             .finally(() => setTimeout(resolve, 1200))
         })
       : Promise.resolve()
+    /*
+     * 导出链路的端到端验证：主进程 → 渲染进程合成 → 落盘。
+     * SPECTRUM_SMOKE_EXPORT=shot 截一张；=record 录三秒再停。
+     */
+    const exportMode = process.env.SPECTRUM_SMOKE_EXPORT
+    const exportPrepared = exportMode
+      ? new Promise<void>(resolve => {
+          if (exportMode === 'record') {
+            window.send(IPC.exportRecordToggle)
+            setTimeout(() => window.send(IPC.exportRecordToggle), 3000)
+            setTimeout(resolve, 5500)
+          } else {
+            window.send(IPC.exportShot)
+            setTimeout(resolve, 1500)
+          }
+        })
+      : Promise.resolve()
     prepared
       .then(() => settingsPrepared)
+      .then(() => exportPrepared)
       .then(() => window.win.webContents.capturePage())
       .then(image => {
         writeFileSync(target, image.toPNG())
       })
       .catch((err: unknown) => console.error('[smoke] 截图失败', err))
       .finally(() => {
-        app.quit()
+        // 设置窗口单独再截一张：面板是独立窗口，主窗口的 capturePage 抓不到它。
+        // 文件名把 .png 换成 .settings.png，一次冒烟能拿到两张图。
+        const panel = settingsWin.window
+        if (panel && !panel.isDestroyed()) {
+          void panel.webContents
+            .capturePage()
+            .then(image => {
+              writeFileSync(target.replace(/\.png$/i, '.settings.png'), image.toPNG())
+            })
+            .catch((err: unknown) => console.error('[smoke] 设置窗口截图失败', err))
+            .finally(() => app.quit())
+        } else {
+          app.quit()
+        }
       })
   }, delay)
 }

@@ -33,6 +33,10 @@ export const KIND = {
 /** 频段划分：前 15% 是低频（鼓），后 25% 是高频（镲/泛音），中间是人声与乐器 */
 const BASS_END = 0.15
 const TREBLE_START = 0.75
+/** 随机选型时三种主体粒子的权重，照配额来，免得某一种被配额卡死 */
+const KIND_WEIGHT_BASS = 0.3
+const KIND_WEIGHT_MID = 0.45
+const KIND_WEIGHT_TREBLE = 0.28
 
 /** 各类粒子的形状参数。生命曲线在 draw 里按 kind 分别处理，不在这里 */
 interface KindShape {
@@ -252,7 +256,8 @@ export class ParticleField {
 
   setConfig(config: Partial<ParticleConfig>): void {
     Object.assign(this.cfg, config)
-    if (config.max !== undefined && config.max !== this.capacity) this.allocate(config.max)
+    // keep=true：拖动「粒子强度」会改上限，但不该把已经在飞的粒子全部清空
+    if (config.max !== undefined && config.max !== this.capacity) this.allocate(config.max, true)
   }
 
   /**
@@ -281,8 +286,29 @@ export class ParticleField {
     this.mood = clamp01(mood)
   }
 
-  private allocate(max: number): void {
+  /**
+   * 重建并行数组。
+   *
+   * keep=true 时把还活着的粒子搬到新数组里 —— 改设置不该让画面里的粒子瞬间清零，
+   * 那看起来像"粒子被关掉了"，而用户只是拖了一下强度滑块。
+   */
+  private allocate(max: number, keep = false): void {
     const n = Math.max(0, Math.floor(max))
+    const keepCount = keep ? Math.min(this.alive, n) : 0
+    const old = {
+      px: this.px,
+      py: this.py,
+      vx: this.vx,
+      vy: this.vy,
+      life: this.life,
+      maxLife: this.maxLife,
+      size: this.size,
+      ox: this.ox,
+      oy: this.oy,
+      phase: this.phase,
+      kind: this.kind,
+      energy: this.energy
+    }
     this.capacity = n
     this.px = new Float32Array(n)
     this.py = new Float32Array(n)
@@ -298,13 +324,85 @@ export class ParticleField {
     this.energy = new Float32Array(n)
     if (this.carry.length < n) this.carry = new Float32Array(n)
     this.kindCount.fill(0)
-    this.alive = 0
+    this.alive = keepCount
+    if (keepCount === 0) return
+    this.px.set(old.px.subarray(0, keepCount))
+    this.py.set(old.py.subarray(0, keepCount))
+    this.vx.set(old.vx.subarray(0, keepCount))
+    this.vy.set(old.vy.subarray(0, keepCount))
+    this.life.set(old.life.subarray(0, keepCount))
+    this.maxLife.set(old.maxLife.subarray(0, keepCount))
+    this.size.set(old.size.subarray(0, keepCount))
+    this.ox.set(old.ox.subarray(0, keepCount))
+    this.oy.set(old.oy.subarray(0, keepCount))
+    this.phase.set(old.phase.subarray(0, keepCount))
+    this.kind.set(old.kind.subarray(0, keepCount))
+    this.energy.set(old.energy.subarray(0, keepCount))
+    // 配额计数必须按搬过来的粒子重算，否则新粒子会被旧计数挡住
+    for (let i = 0; i < keepCount; i++) this.kindCount[this.kind[i]]++
+  }
+
+  /**
+   * 柔光贴图：按颜色缓存一张 64×64 的径向渐变。
+   *
+   * 硬边圆点叠在一起是"一堆小圆"，换成中心亮、边缘化开的贴图后，
+   * 粒子之间会互相晕染，才像光而不是像沙。颜色只在配色变化时变，
+   * 所以缓存命中率很高；超过上限就整体清空重建，避免无限增长。
+   */
+  private readonly sprites = new Map<string, HTMLCanvasElement>()
+
+  private softSprite(color: string): HTMLCanvasElement | null {
+    if (typeof document === 'undefined') return null
+    const cached = this.sprites.get(color)
+    if (cached) return cached
+    const size = 64
+    const canvas = document.createElement('canvas')
+    canvas.width = size
+    canvas.height = size
+    const ctx = canvas.getContext('2d')
+    if (!ctx) return null
+    const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2)
+    g.addColorStop(0, rgbaOf(color, 1))
+    g.addColorStop(0.3, rgbaOf(color, 0.5))
+    g.addColorStop(0.65, rgbaOf(color, 0.14))
+    g.addColorStop(1, rgbaOf(color, 0))
+    ctx.fillStyle = g
+    ctx.fillRect(0, 0, size, size)
+    if (this.sprites.size >= 16) this.sprites.clear()
+    this.sprites.set(color, canvas)
+    return canvas
+  }
+
+  /**
+   * 画一圈柔光。
+   *
+   * 优先用贴图（中心亮、边缘化开）；没有 DOM 的环境（单测）退回硬边圆，
+   * 粒子系统因此在无画布环境里依然可测。
+   */
+  private halo(
+    ctx: CanvasRenderingContext2D,
+    color: string,
+    x: number,
+    y: number,
+    r: number,
+    alpha: number
+  ): void {
+    const sprite = this.softSprite(color)
+    ctx.globalAlpha = alpha
+    if (sprite) {
+      ctx.drawImage(sprite, x - r, y - r, r * 2, r * 2)
+      return
+    }
+    ctx.fillStyle = color
+    ctx.beginPath()
+    ctx.arc(x, y, r * 0.6, 0, 6.283185307179586)
+    ctx.fill()
   }
 
   // ── 发射 ────────────────────────────────────────────────────────────
 
   /**
-   * 柱状形态发射：每根柱的端点按它所属的频段决定粒子类型。
+   * 柱状形态发射：每根柱的端点按能量发射粒子，**种类随机**。
    *
    * 发射量用**连续能量**而不是固定值：小声几乎不出粒子，
    * 中等音量持续冒，高潮重拍大量喷发 —— 没有"开/关"的机械感。
@@ -344,7 +442,8 @@ export class ParticleField {
         continue
       }
       const band = this.bandOf(i, n)
-      // 高频粒子最细碎，需要更密的发射；低频火花少而重
+      // 高频段更细碎，需要更密的发射；低频段少而重。
+      // 粒子种类已经改成随机（见 randomKind），这里只保留「位置决定密度」。
       const bandRate = band === KIND.treble ? 2.4 : band === KIND.mid ? 0.9 : 1.1
       // 连续能量：level 直接进入发射量，而不是只看它是否越过阈值
       this.carry[i] += rate * bandRate * (0.25 + level * 2.2) * (0.4 + this.mood * 0.6) * dt * 60
@@ -354,10 +453,20 @@ export class ParticleField {
         this.carry[i] -= 1
         budget--
         const cx = x[i] + barWidth * 0.5
+        const kind = this.randomKind(rand)
         // 上端发射；下端镜像，让画面上下都有呼应
-        this.spawn(cx, centerY - h, 0, -1, level, band, rand, tangent ? tangent.slope[i] : 0)
+        this.spawn(cx, centerY - h, 0, -1, level, kind, rand, tangent ? tangent.slope[i] : 0)
         if (mirrored && h > 6) {
-          this.spawn(cx, centerY + h, 0, 1, level, band, rand, tangent ? -tangent.slope[i] : 0)
+          this.spawn(
+            cx,
+            centerY + h,
+            0,
+            1,
+            level,
+            this.randomKind(rand),
+            rand,
+            tangent ? -tangent.slope[i] : 0
+          )
         }
       }
       if (this.carry[i] > 1) this.carry[i] = 1
@@ -398,7 +507,7 @@ export class ParticleField {
       while (this.carry[i] >= 1 && budget > 0) {
         this.carry[i] -= 1
         budget--
-        this.spawn(px[i], py[i], dx[i], dy[i], level, band, rand, 0)
+        this.spawn(px[i], py[i], dx[i], dy[i], level, this.randomKind(rand), rand, 0)
       }
       if (this.carry[i] > 1) this.carry[i] = 1
     }
@@ -406,7 +515,7 @@ export class ParticleField {
 
   /**
    * 节拍爆点：只在 onset 触发，数量极少、亮度极高。
-   * 沿低频段随机挑几根柱的端点爆开，做视觉重音而不是满屏爆炸。
+   * 沿整条频谱里能量最高的几根柱爆开，做视觉重音而不是满屏爆炸。
    */
   emitBurst(
     x: Float32Array,
@@ -421,18 +530,17 @@ export class ParticleField {
     const n = Math.min(count, half.length)
     if (n === 0) return
     const scale = maxHalf > 0 ? maxHalf : 1
-    const bassCount = Math.max(2, Math.floor(n * BASS_END))
 
-    // 从低频段里挑能量最高的几根柱，而不是纯随机。
+    // 从全频段里挑能量最高的几根柱，而不是纯随机。
     // 纯随机会挑到几乎没能量的柱子，然后被下面的阈值全部滤掉 ——
     // 表现成"有节拍但一个爆点都没有"。
-    // 这里做一次小范围选择：bassCount 只有二十几根，开销可以忽略。
+    // 这里做一次小范围选择：候选只有 picks 根，开销可以忽略。
     const top: number[] = []
     const picks = Math.min(6, 2 + Math.round(strength * 4))
     for (let k = 0; k < picks; k++) {
       let best = -1
       let bestLevel = -1
-      for (let i = 0; i < bassCount; i++) {
+      for (let i = 0; i < n; i++) {
         if (top.includes(i)) continue
         const lv = half[i] / scale
         if (lv > bestLevel) {
@@ -442,7 +550,7 @@ export class ParticleField {
       }
       if (best < 0) break
       top.push(best)
-      // 阈值降到 3%：只要有低频能量就该有重音，太严会让爆点彻底消失
+      // 阈值降到 3%：只要有能量就该有重音，太严会让爆点彻底消失
       if (bestLevel < 0.03) continue
       const cx = x[best] + barWidth * 0.5
       this.spawn(cx, centerY - half[best], 0, -1, bestLevel, KIND.burst, rand, 0)
@@ -467,12 +575,26 @@ export class ParticleField {
 
   private ambientCarry = 0
 
-  /** 按柱序号判断所属频段 */
+  /** 按柱序号判断所属频段（只用来决定发射密度，种类由 randomKind 掷骰子） */
   private bandOf(index: number, count: number): ParticleKind {
     const t = count > 1 ? index / (count - 1) : 0
     if (t < BASS_END) return KIND.bass
     if (t > TREBLE_START) return KIND.treble
     return KIND.mid
+  }
+
+  /**
+   * 随机挑一种主体粒子：低频火花 / 中频余烬 / 高频星尘。
+   *
+   * 早先种类是按柱所在频段锁定的（低频柱只出火花、高频柱只出星尘），
+   * 画面因此被切成三段颜色；现在任何频段都可能冒出任何一种粒子，
+   * 颜色与位置不再绑定。权重照配额来，免得某一种被配额卡死。
+   */
+  private randomKind(rand: () => number): ParticleKind {
+    const r = rand() * (KIND_WEIGHT_BASS + KIND_WEIGHT_MID + KIND_WEIGHT_TREBLE)
+    if (r < KIND_WEIGHT_BASS) return KIND.bass
+    if (r < KIND_WEIGHT_BASS + KIND_WEIGHT_MID) return KIND.mid
+    return KIND.treble
   }
 
   /** 生成一个粒子；池满时直接丢弃（硬上限，不允许无限增长） */
@@ -637,17 +759,13 @@ export class ParticleField {
     const color = this.colors.ambient
     ctx.save()
     ctx.globalCompositeOperation = 'lighter'
-    ctx.fillStyle = color
     for (let i = 0; i < this.alive; i++) {
       if (this.kind[i] !== KIND.ambient) continue
       const t = this.life[i] / this.maxLife[i]
       // 氛围尘埃：缓慢淡入淡出，中段最亮
       const alpha = Math.sin(t * Math.PI) * 0.16 * (0.5 + this.mood * 0.5)
       if (alpha < 0.01) continue
-      ctx.globalAlpha = alpha
-      ctx.beginPath()
-      ctx.arc(this.px[i], this.py[i], this.size[i], 0, 6.283185307179586)
-      ctx.fill()
+      this.halo(ctx, color, this.px[i], this.py[i], this.size[i] * 2.4, alpha)
     }
     ctx.restore()
   }
@@ -744,10 +862,8 @@ export class ParticleField {
         const tail = Math.min(16, sp * 0.16) * t
         const ux = this.vx[i] / sp
         const uy = this.vy[i] / sp
-        ctx.globalAlpha = alpha * 0.22
-        ctx.beginPath()
-        ctx.arc(this.px[i], this.py[i], s * 2.2, 0, 6.283185307179586)
-        ctx.fill()
+        // 外晕用柔光贴图：余烬本来就是"一团慢慢化开的热气"
+        this.halo(ctx, c.mid, this.px[i], this.py[i], s * 3.4, alpha * 0.5)
         ctx.globalAlpha = alpha * 0.45
         ctx.strokeStyle = c.mid
         ctx.lineWidth = Math.max(0.8, s * 0.7)
@@ -781,8 +897,11 @@ export class ParticleField {
         ctx.beginPath()
         ctx.arc(this.px[i], this.py[i], s * 0.85, 0, 6.283185307179586)
         ctx.fill()
+        // 火花头部也带一圈柔光：硬边亮点在深色底上像"贴上去的"，晕开才像在发光
+        this.halo(ctx, c.bass, this.px[i], this.py[i], s * 2.6, alpha * 0.45)
       } else if (kind === KIND.treble) {
         // 星尘：四芒星。两条交叉细线 + 中心亮点，像闪烁的星尖
+        this.halo(ctx, c.treble, this.px[i], this.py[i], s * 2.2, alpha * 0.5)
         const r2 = s * 2.1
         ctx.globalAlpha = alpha * 0.9
         ctx.strokeStyle = c.treble
@@ -800,6 +919,7 @@ export class ParticleField {
         ctx.fill()
       } else {
         // 爆点：星芒。六道射线 + 实心核，是整幅画面里最亮的重音
+        this.halo(ctx, c.burst, this.px[i], this.py[i], s * 3.2, alpha * 0.6)
         const rays = 6
         const outer = s * 3
         ctx.globalAlpha = alpha * 0.85
@@ -890,4 +1010,12 @@ export class ParticleField {
 
 function clamp01(v: number): number {
   return v < 0 ? 0 : Math.min(v, 1)
+}
+
+/** #rrggbb → rgba(...)，柔光贴图用 */
+function rgbaOf(hex: string, alpha: number): string {
+  const m = /^#([0-9a-fA-F]{6})$/.exec(hex)
+  if (!m) return `rgba(255, 255, 255, ${alpha})`
+  const v = parseInt(m[1], 16)
+  return `rgba(${(v >> 16) & 255}, ${(v >> 8) & 255}, ${v & 255}, ${alpha})`
 }

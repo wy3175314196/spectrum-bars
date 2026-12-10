@@ -1,11 +1,12 @@
-import type { AppSettings, BackgroundMode, SettingsPatch } from './settings'
+import type { AppSettings, BackgroundMode, PresetEntry, SettingsPatch } from './settings'
 import type { AudioSourceInfo, EngineStatus } from './status'
 
 /** 壁纸库条目 */
 export interface WallpaperEntry {
   path: string
   name: string
-  dataUrl: string
+  /** 缩略图（不是原图）：列表只带这个，原图按需用 wallpaper.load 读 */
+  thumbUrl: string
 }
 
 export const IPC = {
@@ -20,6 +21,8 @@ export const IPC = {
   systemAutoLaunchSet: 'system:auto-launch-set',
   /** 打开 Windows 的「启动应用」设置页 */
   systemOpenStartupSettings: 'system:open-startup-settings',
+  /** 列出当前所有屏幕，供设置面板选择频谱铺在哪块屏 */
+  systemDisplays: 'system:displays',
   windowMinimize: 'window:minimize',
   windowClose: 'window:close',
   windowSetBackgroundMode: 'window:set-background-mode',
@@ -73,7 +76,19 @@ export const IPC = {
   /** 查询日志目录路径与文件列表 */
   logsInfo: 'logs:info',
   /** 检查更新：只做版本比对，发现新版就打开下载页 */
-  updateCheck: 'update:check'
+  updateCheck: 'update:check',
+  /** 把全部预设导出为 JSON 文件（弹出保存对话框） */
+  presetsExport: 'presets:export',
+  /** 从 JSON 文件导入预设（弹出打开对话框） */
+  presetsImport: 'presets:import',
+  /** 导出：主进程请求渲染进程截一张当前画面 */
+  exportShot: 'export:shot',
+  /** 导出：主进程请求开始/停止录制 */
+  exportRecordToggle: 'export:record-toggle',
+  /** 导出：渲染进程把数据交回主进程落盘 */
+  exportSave: 'export:save',
+  /** 导出：渲染进程上报录制状态，托盘菜单据此切换文案 */
+  exportRecording: 'export:recording'
 } as const
 
 /** 推送给渲染进程的歌词负载 */
@@ -100,8 +115,13 @@ export interface LyricsPayload {
    * 免得两边各算一遍 songKey 还要保证归一化一致。
    */
   offsetMs: number
-  /** 已匹配到的歌词行；null 表示没有歌词文件 */
-  lines: Array<{ time: number; text: string }> | null
+  /**
+   * 已匹配到的歌词行；null 表示没有歌词文件。
+   *
+   * 缺省表示「和上一次一样」：整份歌词只在换文件时推一次，
+   * 之后每 250ms 的位置推送都不再携带它。
+   */
+  lines?: Array<{ time: number; text: string; words?: Array<{ time: number; text: string }> }> | null
   /** 命中的歌词文件名，便于用户排查 */
   file: string | null
 }
@@ -119,6 +139,14 @@ export interface WindowFlags {
   alwaysOnTop: boolean
   mousePassthrough: boolean
   visible: boolean
+}
+
+/** 一块屏幕的概要，供设置面板选择频谱铺在哪块屏 */
+export interface DisplayInfo {
+  id: number
+  /** 形如「屏幕 1 · 1920×1080」，主屏带后缀 */
+  label: string
+  isPrimary: boolean
 }
 
 export interface AppInfo {
@@ -171,6 +199,8 @@ export interface SpectrumApi {
     setAutoLaunch: (enabled: boolean) => Promise<{ enabled: boolean }>
     /** 打开系统「启动应用」设置页 */
     openStartupSettings: () => Promise<void>
+    /** 当前所有屏幕；id 是 Electron 的 display id */
+    displays(): Promise<DisplayInfo[]>
   }
   wallpaper: {
     /** 列出壁纸库（新的在前） */
@@ -227,10 +257,29 @@ export interface SpectrumApi {
     info(): Promise<{ dir: string; files: string[] }>
   }
 
+  presets: {
+    /** 导出全部预设为 JSON 文件；返回写入的路径，用户取消返回 null */
+    exportAll(): Promise<string | null>
+    /** 从 JSON 文件导入；返回校验后的预设条目，取消或读不出内容返回空数组 */
+    importAll(): Promise<PresetEntry[]>
+  }
+
   update: {
     /** 检查更新；返回最新版本号或 null（无可用更新源时不联网） */
     check(): Promise<{ latest: string | null; url: string | null }>
   }
+
+  exporter: {
+    /** 主进程（托盘菜单）请求截一张当前画面 */
+    onShot(listener: () => void): () => void
+    /** 主进程请求开始/停止录制 */
+    onRecordToggle(listener: () => void): () => void
+    /** 把数据交回主进程落盘；返回保存路径，失败返回 null */
+    save(data: ArrayBuffer, ext: 'png' | 'webm'): Promise<string | null>
+    /** 上报录制状态，托盘菜单据此切换「开始/停止」 */
+    reportRecording(recording: boolean): void
+  }
+
   window: {
     minimize(): void
     close(): void

@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react'
 import type { LyricsPayload } from '../../shared/ipc'
 import { findCurrentLine } from '../../shared/lyrics/lrc'
 import type { LyricsSettings } from '../../shared/settings'
+import { driftColor } from './lyricsColor'
 import { usePlaybackClock } from './usePlaybackClock'
 
 interface LyricsCanvasProps {
@@ -27,10 +28,37 @@ const SAMPLE_STEP = 3
 const LAST_LINE_MS = 4000
 const DEFAULT_FONT = '"Microsoft YaHei", "PingFang SC", system-ui, sans-serif'
 
-/** 按设置拼出 canvas font 字符串 */
+/** 上下文行的两个方向；提为常量，柱循环里每帧新建数组就是白分配 */
+const CONTEXT_DIRS = [-1, 1] as const
+
+/** 按设置拼出 canvas font 字符串；按「设置对象 × 字号」缓存，帧内不再拼字符串 */
+let fontMemoSettings: LyricsSettings | null = null
+const fontMemo = new Map<number, string>()
 function fontOf(s: LyricsSettings, size: number): string {
+  if (s !== fontMemoSettings) {
+    fontMemoSettings = s
+    fontMemo.clear()
+  }
+  const hit = fontMemo.get(size)
+  if (hit !== undefined) return hit
   const family = s.fontFamily.trim() || DEFAULT_FONT
-  return `${s.fontWeight} ${size}px ${family}`
+  const font = `${s.fontWeight} ${size}px ${family}`
+  fontMemo.set(size, font)
+  return font
+}
+
+/** 布局结果按「设置对象 × 画布尺寸」缓存：它每帧都一样，重算只是白分配一个对象 */
+let layoutMemoSettings: LyricsSettings | null = null
+let layoutMemoW = -1
+let layoutMemoH = -1
+let layoutMemo: ReturnType<typeof lyricLayout> | null = null
+function cachedLayout(s: LyricsSettings, w: number, h: number): ReturnType<typeof lyricLayout> {
+  if (s === layoutMemoSettings && w === layoutMemoW && h === layoutMemoH && layoutMemo) return layoutMemo
+  layoutMemoSettings = s
+  layoutMemoW = w
+  layoutMemoH = h
+  layoutMemo = lyricLayout(s, w, h)
+  return layoutMemo
 }
 
 /**
@@ -94,7 +122,11 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
   const payloadActiveRef = useRef(payload.active)
   const payloadOffsetRef = useRef(payload.offsetMs ?? 0)
   const lineIndexRef = useRef(-1)
+  /** 帧循环是否该继续：歌词关掉或没有播放时整条循环都停掉，不白跑 60fps */
+  const shouldRunRef = useRef(false)
+  const drawRef = useRef<(() => void) | null>(null)
 
+  shouldRunRef.current = settings.enabled && payload.active
   if (clock !== clockRef.current.value) {
     clockRef.current = { value: clock, at: performance.now() }
   } else if (clockRef.current.at === 0) {
@@ -216,12 +248,18 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
           textChangedAt.current = nowSec
           if (s.dissolve && previous && previous !== next) dissolveText(previous)
         }
-        // 卡拉OK 进度：本行起点到下一行起点之间
+        // 卡拉OK 进度：有逐字时间轴就按字推，没有才按整行时长均分
         if (idx >= 0) {
-          const start = linesNow[idx].time
+          const line = linesNow[idx]
+          const start = line.time
           const end = idx + 1 < linesNow.length ? linesNow[idx + 1].time : start + LAST_LINE_MS
-          const span = Math.max(1, end - start)
-          progress = Math.max(0, Math.min(1, (at - start) / span))
+          const byWord = line.words ? wordProgress(line.words, at, end) : null
+          if (byWord !== null) {
+            progress = byWord
+          } else {
+            const span = Math.max(1, end - start)
+            progress = Math.max(0, Math.min(1, (at - start) / span))
+          }
         }
       } else {
         lineIndexRef.current = -1
@@ -232,15 +270,19 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
       ctx.clearRect(0, 0, w, h)
 
-      // 关掉歌词或没有播放时只清屏；元素常驻以保住尺寸与循环
-      if (!s.enabled || !payloadActiveRef.current) {
+      // 状态在帧与帧之间变了：清完这一帧就收工，由启停 effect 决定何时再跑
+      if (!shouldRunRef.current) {
         particles.current = []
         currentText.current = ''
-        rafRef.current = requestAnimationFrame(draw)
+        rafRef.current = 0
         return
       }
 
-      const lay = lyricLayout(s, w, h)
+      const lay = cachedLayout(s, w, h)
+      // 颜色漂移：主色、卡拉OK 色、发光色各算一次（内部有缓存，稳定后零分配）
+      const mainColor = driftColor(s.color, nowSec, s.colorDrift)
+      const karaokeColor = driftColor(s.karaokeColor, nowSec, s.colorDrift)
+      const glowColor = driftColor(s.glowColor, nowSec, s.colorDrift)
       const lineH = s.fontSize * s.activeScale + s.lineGap
       const activeSize = s.fontSize * s.activeScale
 
@@ -265,7 +307,7 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
       if (s.multiLine && linesNow && linesNow.length > 0 && lineIndexRef.current >= 0) {
         const idx = lineIndexRef.current
         for (let d = s.contextLines; d >= 1; d--) {
-          for (const dir of [-1, 1]) {
+          for (const dir of CONTEXT_DIRS) {
             const i = idx + dir * d
             if (i < 0 || i >= linesNow.length) continue
             const text = linesNow[i].text
@@ -277,7 +319,7 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
             ctx.font = fontOf(s, s.fontSize * s.contextScale)
             ctx.textAlign = lay.align
             ctx.textBaseline = 'middle'
-            ctx.fillStyle = s.color
+            ctx.fillStyle = mainColor
             if (s.shadow > 0) {
               ctx.shadowColor = 'rgba(0,0,0,0.9)'
               ctx.shadowBlur = s.shadow * 0.22
@@ -297,7 +339,8 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
         const t = Math.min(1, age / fadeSec)
         const eased = 1 - (1 - t) * (1 - t)
         // 呼吸：播放中缓慢起伏，幅度很小，静止画面才不会显得呆板
-        const breathe = 1 + (payloadStatusRef.current === 'Playing' ? s.breathe * Math.sin(nowSec * 1.6) : 0)
+        // 呼吸不依赖播放状态：暂停时文字也该是「活着」的
+        const breathe = 1 + s.breathe * Math.sin(nowSec * 1.6)
 
         ctx.save()
         ctx.globalAlpha = eased
@@ -322,9 +365,9 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
           ctx.shadowBlur = s.shadow * 0.3
           ctx.shadowOffsetY = 2
         }
-        ctx.fillStyle = s.color
+        ctx.fillStyle = mainColor
         if (s.glow && s.glowBlur > 0) {
-          ctx.shadowColor = s.glowColor
+          ctx.shadowColor = glowColor
           ctx.shadowBlur = s.glowBlur
         }
         ctx.fillText(text, 0, 0, lay.maxWidth)
@@ -342,9 +385,9 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
           ctx.beginPath()
           ctx.rect(startX, -activeSize, full * progress, activeSize * 2)
           ctx.clip()
-          ctx.fillStyle = s.karaokeColor
+          ctx.fillStyle = karaokeColor
           if (s.glow && s.glowBlur > 0) {
-            ctx.shadowColor = s.karaokeColor
+            ctx.shadowColor = karaokeColor
             ctx.shadowBlur = s.glowBlur * 1.4
           }
           ctx.fillText(text, 0, 0, lay.maxWidth)
@@ -362,14 +405,14 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
         ctx.font = fontOf(s, s.titleFontSize)
         ctx.textAlign = lay.align
         ctx.textBaseline = 'middle'
-        ctx.fillStyle = s.color
+        ctx.fillStyle = mainColor
         ctx.globalAlpha = 0.72
         if (s.shadow > 0) {
           ctx.shadowColor = 'rgba(0,0,0,0.9)'
           ctx.shadowBlur = s.shadow * 0.15
         }
         if (s.glow && s.glowBlur > 0) {
-          ctx.shadowColor = s.glowColor
+          ctx.shadowColor = glowColor
           ctx.shadowBlur = s.glowBlur * 0.6
         }
         ctx.fillText(title, lay.x, lay.titleY, lay.maxWidth)
@@ -404,9 +447,39 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
 
       rafRef.current = requestAnimationFrame(draw)
     }
-    rafRef.current = requestAnimationFrame(draw)
-    return () => cancelAnimationFrame(rafRef.current)
+    drawRef.current = draw
+    return () => {
+      drawRef.current = null
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+    }
   }, [])
+
+  /*
+   * 按需启停帧循环。
+   *
+   * 歌词关掉或没有播放时，原来的循环仍然每帧清屏并新建一个粒子数组，
+   * 白占一条 60fps 的合成链路。这里直接停掉，需要时再拉起来。
+   */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: 这两个值是「何时启停」的触发条件，值本身走 ref
+  useEffect(() => {
+    if (shouldRunRef.current) {
+      if (rafRef.current === 0 && drawRef.current) rafRef.current = requestAnimationFrame(drawRef.current)
+      return
+    }
+    if (rafRef.current !== 0) {
+      cancelAnimationFrame(rafRef.current)
+      rafRef.current = 0
+    }
+    const canvas = canvasRef.current
+    const ctx = canvas?.getContext('2d')
+    if (canvas && ctx) {
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.clearRect(0, 0, canvas.width, canvas.height)
+    }
+    particles.current = []
+    currentText.current = ''
+  }, [settings.enabled, payload.active])
 
   // 媒体停止时清空，避免残留上一首的歌词
   useEffect(() => {
@@ -435,6 +508,32 @@ export function LyricsCanvas({ payload, settings }: LyricsCanvasProps) {
    * 所以开关判断放进绘制循环，元素本身常驻。
    */
   return <canvas ref={canvasRef} className="lyrics-canvas" aria-live="polite" />
+}
+
+/**
+ * 逐字时间轴下的进度 0..1。
+ *
+ * 每个字在它自己的时间段里线性推进，所以高亮是「一个字一个字亮过去」，
+ * 和酷狗客户端看到的一致；没有逐字数据时返回 null，调用方退回整行均分。
+ */
+function wordProgress(
+  words: Array<{ time: number; text: string }>,
+  at: number,
+  lineEnd: number
+): number | null {
+  if (words.length === 0) return null
+  let total = 0
+  for (const word of words) total += word.text.length
+  if (total === 0) return null
+  let sung = 0
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i]
+    if (at < word.time) break
+    const next = i + 1 < words.length ? words[i + 1].time : lineEnd
+    const span = Math.max(1, next - word.time)
+    sung += word.text.length * Math.min(1, (at - word.time) / span)
+  }
+  return Math.min(1, sung / total)
 }
 
 /** 量一句文字的像素宽度 */

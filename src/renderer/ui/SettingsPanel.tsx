@@ -3,6 +3,8 @@ import type { AppSettings, SettingsPatch } from '../../shared/settings'
 import type { EngineStatus } from '../../shared/status'
 import { SettingsStore } from '../state/settingsStore'
 import { EffectsSection } from './EffectsSection'
+import { PresetSection } from './PresetSection'
+import { PreviewStage } from './PreviewStage'
 import { AppearanceSection, AudioSection, LyricsSection, SystemSection } from './sections'
 import { ThemeSection } from './ThemeSection'
 import { WallpaperSection } from './WallpaperSection'
@@ -14,7 +16,7 @@ import { WallpaperSection } from './WallpaperSection'
  * 设置项已经有四十多个，长列表里找一个开关要滚很久；
  * 分组导航能让每个区块都一目了然，也符合常见桌面应用的设置习惯。
  */
-type TabId = 'theme' | 'appearance' | 'effects' | 'wallpaper' | 'audio' | 'lyrics' | 'system'
+type TabId = 'theme' | 'presets' | 'appearance' | 'effects' | 'wallpaper' | 'audio' | 'lyrics' | 'system'
 
 interface TabDef {
   id: TabId
@@ -29,6 +31,12 @@ const TABS: TabDef[] = [
     label: '主题',
     hint: '一键套用整套风格',
     icon: 'M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z'
+  },
+  {
+    id: 'presets',
+    label: '预设',
+    hint: '保存与切换你自己的风格',
+    icon: 'M6 4h12v16l-6-4-6 4z'
   },
   { id: 'appearance', label: '外观', hint: '形态与配色', icon: 'M4 16c3-8 5 8 8 0s5 8 8 0' },
   {
@@ -52,6 +60,7 @@ const TABS: TabDef[] = [
  */
 const SEARCH_INDEX: Record<TabId, string[]> = {
   theme: ['午夜玻璃', '光环', '银线', '主题'],
+  presets: ['预设', '保存当前外观', '导出', '导入', '改名', '删除'],
   appearance: [
     '整体透明度',
     '水平偏移',
@@ -61,6 +70,8 @@ const SEARCH_INDEX: Record<TabId, string[]> = {
     '圆角半径',
     '边缘渐隐范围',
     '频谱形态',
+    '叠加形态',
+    '叠加层透明度',
     '柱体轮廓',
     '上下对称',
     '主色调',
@@ -78,6 +89,10 @@ const SEARCH_INDEX: Record<TabId, string[]> = {
   ],
   effects: [
     '柱顶辉光',
+    '整体柔光',
+    '柔光范围',
+    '柔光亮度',
+    '鼓点冲击',
     '峰值保持',
     '随频率变色',
     '背景光晕',
@@ -101,7 +116,7 @@ const SEARCH_INDEX: Record<TabId, string[]> = {
     '光晕范围',
     '回弹力度'
   ],
-  wallpaper: ['背景画面', '背景不透明度', '跟随频谱配色'],
+  wallpaper: ['舞台背景', '舞台不透明度', '背景画面', '背景不透明度', '跟随频谱配色', '透明'],
   audio: [
     '输入源',
     'FFT 采样点数',
@@ -127,9 +142,11 @@ const SEARCH_INDEX: Record<TabId, string[]> = {
     '歌曲名称字号',
     '歌名与歌词间距',
     '当前歌曲',
-    '歌词文件'
+    '歌词文件',
+    '呼吸幅度',
+    '颜色漂移'
   ],
-  system: ['占屏比例', '锁定窗口', '开机自启', '本窗口透明度', '自动降级']
+  system: ['占屏比例', '显示屏幕', '锁定窗口', '开机自启', '本窗口透明度', '自动降级']
 }
 
 /** 主窗口还没上报状态时的占位，避免各区拿到 null */
@@ -179,7 +196,9 @@ export function SettingsPanel() {
       void window.spectrum.status
         .latest()
         .then(next => {
-          if (alive && next) setStatus(next)
+          // 状态没变就不动 state：主窗口只在状态/画质变化时才上报，
+          // 每秒轮询拿回来的往往是同一份内容，没必要整棵树重渲染一遍
+          if (alive && next) setStatus(prev => (JSON.stringify(prev) === JSON.stringify(next) ? prev : next))
         })
         .catch(() => undefined)
     }
@@ -293,6 +312,12 @@ function SettingsPanelBody({
     if (target && target.id !== tab) onTab(target.id)
   }, [query, onTab, tab])
 
+  /*
+   * 依赖必须带 tab：上面的 effect 命中后会自动切分区，
+   * 新挂载的分区里所有控件都还没打过 is-match，会被搜索态的 CSS 整片藏掉，
+   * 表现为「搜到了、跳过去了、内容区却是空的」。
+   */
+  // biome-ignore lint/correctness/useExhaustiveDependencies: tab 不在函数体里读，但分区切换必须重扫
   useEffect(() => {
     const q = query.trim().toLowerCase()
     const fields = document.querySelectorAll<HTMLElement>('.panel__body .field')
@@ -301,12 +326,17 @@ function SettingsPanelBody({
       const hit = q === '' || label.includes(q)
       el.classList.toggle('is-match', hit)
     })
+    // 细调项是包着若干 .field 的容器：父容器 display:none 会连命中项一起吃掉，
+    // 所以容器自己也要按「内部有没有命中」打标记
+    document.querySelectorAll<HTMLElement>('.panel__body .tuning-field').forEach(el => {
+      el.classList.toggle('is-match', q === '' || el.querySelector('.field.is-match') !== null)
+    })
     // 分区级：整个分区一个都没命中就整体隐藏，避免留一堆空标题
     document.querySelectorAll<HTMLElement>('.panel__body .section').forEach(sec => {
       const any = sec.querySelector('.field.is-match') !== null
       sec.classList.toggle('is-match', q === '' || any)
     })
-  }, [query])
+  }, [query, tab])
   const active = TABS.find(t => t.id === tab) ?? TABS[0]
 
   return (
@@ -350,8 +380,10 @@ function SettingsPanelBody({
             onChange={e => onQuery(e.target.value)}
           />
         </header>
+        <PreviewStage appearance={settings.appearance} />
         <div className={`panel__body${query.trim() ? ' is-searching' : ''}`}>
           {tab === 'theme' && <ThemeSection settings={settings} onPatch={onPatch} />}
+          {tab === 'presets' && <PresetSection settings={settings} onPatch={onPatch} />}
           {tab === 'appearance' && <AppearanceSection settings={settings} onPatch={onPatch} />}
           {tab === 'effects' && <EffectsSection settings={settings} onPatch={onPatch} />}
           {tab === 'wallpaper' && <WallpaperSection settings={settings} onPatch={onPatch} />}

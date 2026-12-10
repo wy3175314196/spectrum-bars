@@ -1705,3 +1705,479 @@ html #root {
   -webkit-mask: repeating-linear-gradient(90deg, #000 0 1px, transparent 1px 2px);
   mask: repeating-linear-gradient(90deg, #000 0 1px, transparent 1px 2px);
 }
+/* ---- 预设分区 ----
+ * 卡片和主题卡片同一套语言（左侧色条 + 文字），但预设多一行操作按钮。
+ * 整个卡片可点（套用），按钮单独成区，避免点按钮时误触套用。
+ */
+.preset-save {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.preset-save__input {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font: inherit;
+}
+
+.preset-save__input:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.preset-save__btn {
+  flex: none;
+  padding: 7px 14px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: rgba(34, 224, 192, 0.12);
+  color: var(--accent);
+  font: inherit;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.preset-save__btn:hover:not(:disabled) {
+  background: rgba(34, 224, 192, 0.22);
+}
+
+.preset-save__btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.preset-empty {
+  margin: 12px 0;
+  padding: 14px 12px;
+  border: 1px dashed var(--line);
+  border-radius: 10px;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.preset-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 12px 0;
+}
+
+.preset-card {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.preset-card:hover {
+  border-color: var(--accent);
+}
+
+.preset-card.is-active {
+  border-color: var(--accent);
+  background: rgba(34, 224, 192, 0.08);
+}
+
+.preset-card__hit {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.preset-card__bar {
+  flex: none;
+  width: 44px;
+  height: 26px;
+  border-radius: 6px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
+}
+
+.preset-card__meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.preset-card__name {
+  font-size: 13px;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preset-card__sub {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.preset-card__rename {
+  width: 100%;
+  padding: 2px 6px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.35);
+  color: var(--text);
+  font: inherit;
+}
+
+.preset-card__actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-right: 8px;
+}
+
+.preset-card__act {
+  padding: 3px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.preset-card__act:hover {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.preset-card__act--danger:hover {
+  color: #fff;
+  border-color: var(--danger);
+  background: rgba(255, 107, 107, 0.18);
+}
+
+.preset-io {
+  display: flex;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.preset-note {
+  margin: 10px 0 0;
+  font-size: 11px;
+  color: var(--accent);
+}
+
+/* ============ 面板观感升级（覆盖式，后写者胜） ============
+ * 原来的面板是纯色底 + 一条条分隔线，信息层级全靠字号，
+ * 四十多个设置项摊开时看不出"哪些是一组"。这里做四件事：
+ *   1. 窗口底色换成带两团柔光的深色渐变，不再是死黑
+ *   2. 分区改成卡片：圆角 + 极淡底色 + 描边，组与组之间有边界
+ *   3. 导航当前项用渐变 + 内描边，在半透明窗口上也清楚
+ *   4. 每一行悬停时轻微提亮，鼠标在哪一项上一目了然
+ */
+
+/* 1) 窗口底色 */
+html[data-view='settings'] body {
+  background:
+    radial-gradient(1100px 620px at 82% -12%, rgba(34, 224, 192, 0.08), transparent 62%),
+    radial-gradient(900px 520px at -6% 104%, rgba(47, 107, 255, 0.1), transparent 60%),
+    #0d1017;
+}
+
+/* 2) 导航 */
+.panel {
+  grid-template-columns: 212px minmax(0, 1fr);
+}
+
+.panel__nav {
+  padding: 20px 12px 14px;
+  border-right: 1px solid rgba(255, 255, 255, 0.07);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.035), rgba(255, 255, 255, 0.008));
+}
+
+.panel__brand {
+  padding: 0 12px 20px;
+  font-size: 15px;
+}
+
+.panel__brand-mark {
+  box-shadow: 0 0 14px rgba(34, 224, 192, 0.55);
+}
+
+.panel__tab {
+  padding: 10px 12px 10px 16px;
+  border-radius: 10px;
+}
+
+.panel__tab.is-active {
+  background: linear-gradient(90deg, rgba(34, 224, 192, 0.2), rgba(34, 224, 192, 0.04));
+  box-shadow: inset 0 0 0 1px rgba(34, 224, 192, 0.22);
+}
+
+/* 3) 分区卡片 */
+.panel__body {
+  padding: 20px 26px 44px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+.section {
+  margin-bottom: 16px;
+  padding: 16px 18px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.022);
+}
+
+.section:last-child {
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.section__title {
+  font-size: 13px;
+  letter-spacing: 0.06em;
+  color: var(--text);
+}
+
+.section__sub {
+  margin: 18px 0 10px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  letter-spacing: 0.12em;
+}
+
+/* 4) 行悬停 */
+.field {
+  margin: 0 -8px 4px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  transition: background var(--dur-fast) var(--ease-out);
+}
+
+.field:hover {
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.field--row {
+  gap: 12px;
+}
+
+/* 搜索框：给个更明确的输入感 */
+.panel__search {
+  width: 200px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+
+/* ---- 渐变配色编辑器 ----
+ * 预览条 + 可拖拽的色标手柄 + 选中色标的编辑区 + 内置调色板。
+ * 手柄层叠在预览条上（pointer-events:none，只让手柄本身可点），
+ * 这样拖拽时量到的宽度与渐变条完全一致，落点才准。
+ */
+.gradient-editor {
+  margin-bottom: 14px;
+}
+
+.gradient-editor__preview {
+  position: relative;
+  height: 34px;
+  margin-bottom: 12px;
+}
+
+.gradient-editor__bar {
+  display: block;
+  width: 100%;
+  height: 28px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  cursor: copy;
+}
+
+.gradient-editor__bar:disabled {
+  cursor: default;
+}
+
+.gradient-editor__handles {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.gradient-editor__handle {
+  position: absolute;
+  top: 50%;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 2px solid rgba(255, 255, 255, 0.88);
+  border-radius: 50%;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.6);
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  cursor: grab;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.gradient-editor__handle:active {
+  cursor: grabbing;
+}
+
+.gradient-editor__handle.is-active {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  transform: translate(-50%, -50%) scale(1.18);
+}
+
+.gradient-editor__panel {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.gradient-editor__color {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.gradient-editor__picker {
+  width: 32px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.gradient-editor__hex {
+  width: 92px;
+  padding: 5px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font: inherit;
+  font-family: ui-monospace, Consolas, monospace;
+}
+
+.gradient-editor__hex:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.gradient-editor__meta {
+  color: var(--text-dim);
+  font-size: 11px;
+}
+
+.gradient-editor__tools {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.gradient-editor__tool {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.05);
+  color: var(--text-dim);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.gradient-editor__tool:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--accent);
+}
+
+.gradient-editor__tool:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.gradient-editor__palettes {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.gradient-editor__palette {
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 5px;
+  cursor: pointer;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.gradient-editor__palette:hover {
+  transform: translateY(-1px);
+}
+
+.gradient-editor__palette.is-active {
+  box-shadow: 0 0 0 2px var(--accent) inset;
+}
+
+.gradient-editor__hint {
+  display: block;
+  color: var(--text-dim);
+  font-size: 11px;
+  opacity: 0.75;
+}
+
+
+/* ---- 面板内实时预览 ----
+ * 预览画布直接复用主渲染器，所以观感与桌面一致。
+ * 画布本身是透明的（窗口透明是硬约束），这里给它垫一层深色底，
+ * 否则发光与粒子在深色面板上会看不清。
+ */
+.preview {
+  flex: 0 0 auto;
+  --preview-height: 150px;
+  padding: 12px 26px 16px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.015);
+}
+
+.preview__label {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 11px;
+  letter-spacing: 0.12em;
+  color: var(--text-dim);
+}
+
+.preview__canvas {
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 10px;
+  background:
+    radial-gradient(120% 90% at 50% 100%, rgba(34, 224, 192, 0.07), transparent 60%),
+    #070a11;
+}
+

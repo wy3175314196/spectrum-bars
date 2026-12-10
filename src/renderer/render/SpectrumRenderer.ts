@@ -7,14 +7,19 @@ import {
   supportsInnerFlow,
   supportsPeakHold
 } from '../../shared/shapeCapability'
-import { Effects, spectrumColorAt, withAlpha } from './Effects'
+import { createAlphaContext } from './AlphaContext'
+import { Effects, SpectrumPalette, shade, withAlpha } from './Effects'
+import { GlowLayer } from './GlowLayer'
 import { Gradient } from './Gradient'
 import { ringAngle, ringGeometry, spiralAngle, spiralRadius } from './geometry'
 import { Layout } from './Layout'
+import { isLightStage } from './lightStages'
 import { ParticleField } from './ParticleField'
 import { PeakHold } from './PeakHold'
 import { budgetFor, type QualityLevel } from './quality'
 import { StageBackgroundPainter } from './StageBackground'
+import { paintArcs } from './shapes/arcs'
+import { paintArea } from './shapes/area'
 import { paintBeads } from './shapes/beads'
 import { paintBlocks } from './shapes/blocks'
 import { paintCloud } from './shapes/cloud'
@@ -23,10 +28,12 @@ import { paintFork } from './shapes/fork'
 import { paintLine } from './shapes/line'
 import { paintRadial } from './shapes/radial'
 import { paintRidge } from './shapes/ridge'
+import { paintRipples } from './shapes/ripples'
 import type { ShapeContext, ShapePainters } from './shapes/ShapeContext'
 import { paintSpiral } from './shapes/spiral'
 import { paintSpokes } from './shapes/spokes'
 import { paintStereo } from './shapes/stereo'
+import { paintTiles } from './shapes/tiles'
 
 const TAU = 6.283185307179586
 
@@ -42,7 +49,11 @@ const SHAPE_PAINTERS: ShapePainters = {
   fork: paintFork,
   cloud: paintCloud,
   beads: paintBeads,
-  spokes: paintSpokes
+  spokes: paintSpokes,
+  area: paintArea,
+  arcs: paintArcs,
+  tiles: paintTiles,
+  ripples: paintRipples
 }
 
 /** 方格形态里单个格子的高度 */
@@ -88,6 +99,8 @@ export class SpectrumRenderer {
 
   /** 舞台背景（缓存的离屏画布） */
   private readonly stageBg = new StageBackgroundPainter()
+  /** 整体柔光层 */
+  private readonly glow = new GlowLayer()
 
   private readonly particleColors = {
     bass: '#ff6b3d',
@@ -105,13 +118,36 @@ export class SpectrumRenderer {
   /** 当前生效的渲染预算 */
   private budget = budgetFor(0)
   /**
-   * 背景是否完全透明。项目已固定为透明：
-   * 光晕和景深压暗都会盖住桌面壁纸，必须跳过全画布填充。
+   * 背景是否完全透明（直接露出桌面壁纸）。
+   *
+   * 光晕和景深压暗都是全画布填充，透明时会把桌面壁纸糊掉，必须跳过；
+   * 选了舞台背景或自定义壁纸时画面本身不透明，这两个特效才有意义。
    */
-  private readonly transparentBackground = true
+  private get transparentBackground(): boolean {
+    const bg = this.appearance?.background
+    return (bg?.stage ?? 'none') === 'none' && !bg?.customImage
+  }
 
   /** 每根柱的半高缓存，供粒子与峰值复用，避免每帧新建数组 */
   private halfs = new Float32Array(0)
+  /** 逐柱颜色缓存：形态绘制器、能量流光、柱顶辉光读的是同一份 */
+  private readonly palette = new SpectrumPalette()
+  private barColors: string[] = []
+  /** 上一次重排时的影响因素签名；用来跳过没必要的重排 */
+  private layoutSig = ''
+  /**
+   * 频谱内容占画布的比例（0.3..1）。
+   *
+   * 只缩内容：窗口、舞台背景、背景光晕仍然铺满整屏，
+   * 所以缩小后四周不会露出桌面（那圈"黑边"）。
+   */
+  private contentScale = 1
+  private contentW = 0
+  private contentH = 0
+  private contentX = 0
+  private contentY = 0
+  /** 壁纸加载序号：只有最后一次请求的结果才允许落地 */
+  private wallpaperToken = 0
   /** 环形/螺旋形态的粒子发射点与方向 */
   private emitX = new Float32Array(0)
   private emitY = new Float32Array(0)
@@ -175,14 +211,42 @@ export class SpectrumRenderer {
     }
     // 画质档位会再削一次粒子预算，所以统一走 applyBudget
     this.applyBudget()
-    // 壁纸路径变化时重新取图；空值表示清除
+    // 壁纸路径变化时重新取图；空值表示清除。
+    // 序号保护：快速连点时先发起的 load 可能后返回，别让旧图盖掉新图
     const wanted = appearance.background.customImage
     if (wanted !== this.customImagePath) {
       this.customImagePath = wanted
+      const token = ++this.wallpaperToken
       if (!wanted) this.stageBg.setCustomImage(null)
-      else void window.spectrum.wallpaper.load(wanted).then(url => this.stageBg.setCustomImage(url))
+      else {
+        void window.spectrum.wallpaper.load(wanted).then(url => {
+          if (token === this.wallpaperToken) this.stageBg.setCustomImage(url)
+        })
+      }
     }
-    this.relayout()
+    /*
+     * 只在真正影响布局/渐变的字段变了才重排。
+     *
+     * applyAppearance 会被任何设置变更触发（改音频、改歌词也会），
+     * 而重排要重算全部柱坐标并重建 CanvasGradient，白做一遍很浪费。
+     */
+    const signature = layoutSignature(appearance)
+    if (signature !== this.layoutSig) {
+      this.layoutSig = signature
+      // 配色换了：按旧配色算出的情绪混合色作废，下一帧重新算
+      this.moodSteps = null
+      this.activeColors = null
+      this.relayout()
+    }
+  }
+
+  /** 释放离屏画布与缓存；预览器卸载时调用，主窗口由页面生命周期负责 */
+  dispose(): void {
+    this.stageBg.dispose()
+    this.glow.dispose()
+    this.halfs = new Float32Array(0)
+    this.barColors = []
+    this.activeColors = null
   }
 
   /**
@@ -229,7 +293,7 @@ export class SpectrumRenderer {
         this.moodSteps = null
         // 关掉情绪配色时也要把运行期色标还原，否则柱子会停在上一套颜色
         this.activeColors = base
-        this.gradient.rebuild(this.ctx, this.cssWidth, this.appearance?.edgeFade ?? 0.12, base)
+        this.gradient.rebuild(this.ctx, this.contentW, this.appearance?.edgeFade ?? 0.12, base)
       }
       return
     }
@@ -244,7 +308,35 @@ export class SpectrumRenderer {
     // 关键：逐柱上色（colorAt）和光晕/粒子（ends）都读这份运行期色标，
     // 只重建横向渐变的话柱子会保持原配色，看起来像没生效。
     this.activeColors = { ...base, stops: mixedStops }
-    this.gradient.rebuild(this.ctx, this.cssWidth, this.appearance?.edgeFade ?? 0.12, this.activeColors)
+    this.gradient.rebuild(this.ctx, this.contentW, this.appearance?.edgeFade ?? 0.12, this.activeColors)
+  }
+
+  /** 背景呼吸与粒子用的多色串（用 | 分隔）；按色标引用缓存，情绪换档时才重算 */
+  private breatheStopsRef: readonly string[] | undefined = undefined
+  private breatheReady = false
+  private breatheValue = ''
+
+  private breatheColors(): string {
+    const stops = this.activeColors?.stops
+    if (this.breatheReady && stops === this.breatheStopsRef) return this.breatheValue
+    this.breatheReady = true
+    this.breatheStopsRef = stops
+    // 兜底也给出三种颜色，避免启动瞬间呼吸和粒子只有单色
+    if (!stops || stops.length === 0) {
+      this.breatheValue = '#2f6bff|#34c4f5|#22e0c0'
+      return this.breatheValue
+    }
+    /*
+     * 多个颜色而不是一个：
+     * 单色呼吸看久了很单调，取首、中、尾三个色相错开，
+     * 呼吸时几种颜色交替占上风，画面才有层次。
+     * 跳过接近白色的色标，否则在浅底上完全看不见。
+     */
+    const vivid = stops.filter(s => !/^#(f|e)[0-9a-f]/i.test(s))
+    const pool = vivid.length >= 2 ? vivid : stops
+    const picks = [pool[0], pool[Math.floor(pool.length / 2)], pool[pool.length - 1]]
+    this.breatheValue = picks.filter((v, i) => v && picks.indexOf(v) === i).join('|')
+    return this.breatheValue
   }
 
   /**
@@ -269,7 +361,8 @@ export class SpectrumRenderer {
 
     const mood = this.lastMood
     this.particles.setBands(bass, mid, treble, mood)
-    this.particles.setCenter(this.cssWidth / 2, this.cssHeight / 2)
+    this.particles.setCenter(this.contentW / 2, this.contentH / 2)
+    this.particles.setBounds(this.contentW, this.contentH)
 
     // 颜色与频谱同源：低频取暖端、中频取中段、高频提亮到近白
     const colors = this.activeColors ?? this.appearance?.gradient
@@ -290,6 +383,19 @@ export class SpectrumRenderer {
     }
   }
 
+  /**
+   * 占屏比例：频谱内容按比例缩到画布中间。
+   *
+   * 窗口本身不缩 —— 舞台背景、背景光晕、歌词仍然铺满整屏，
+   * 所以调小之后四周不会露出桌面。柱宽与间距不变，柱数与最大高度跟着变小。
+   */
+  setContentScale(ratio: number): void {
+    const next = Math.max(0.3, Math.min(1, ratio))
+    if (Math.abs(next - this.contentScale) < 0.001) return
+    this.contentScale = next
+    this.relayout()
+  }
+
   /** 按 CSS 尺寸与 DPR 重设后备缓冲；用 setTransform 而不是累加 scale */
   resize(width: number, height: number, dpr: number): void {
     this.canvas.width = Math.max(1, Math.round(width * dpr))
@@ -307,7 +413,7 @@ export class SpectrumRenderer {
    *   安静的段落自动收敛成平缓的低亮度画面。
    * @param onset 这一帧是否检测到节拍冲击，用于触发涟漪
    */
-  render(levels: Float32Array, count: number, dt = 0, mood = 0, onset = false): void {
+  render(levels: Float32Array, count: number, dt = 0, mood = 0, onset = false, pulse = 0): void {
     const { ctx, layout, effects } = this
     /*
      * 每帧重置坐标系。
@@ -333,26 +439,14 @@ export class SpectrumRenderer {
       }
     }
 
-    /** 背景呼吸与粒子用的多色串（用 | 分隔） */
-    const breatheColors = (): string => {
-      const stops = this.activeColors?.stops
-      // 兜底也给出三种颜色，避免启动瞬间呼吸和粒子只有单色
-      if (!stops || stops.length === 0) return '#2f6bff|#34c4f5|#22e0c0'
-      /*
-       * 多个颜色而不是一个：
-       * 单色呼吸看久了很单调，取首、中、尾三个色相错开，
-       * 呼吸时几种颜色交替占上风，画面才有层次。
-       * 跳过接近白色的色标，否则在浅底上完全看不见。
-       */
-      const vivid = stops.filter(s => !/^#(f|e)[0-9a-f]/i.test(s))
-      const pool = vivid.length >= 2 ? vivid : stops
-      const picks = [pool[0], pool[Math.floor(pool.length / 2)], pool[pool.length - 1]]
-      return picks.filter((v, i) => v && picks.indexOf(v) === i).join('|')
-    }
-
     // 舞台背景：画在坐标系平移之前，背景本身不该跟着频谱移动
     const bgStage = this.appearance?.background.stage ?? 'none'
     const bgCfg = this.appearance?.background
+    /*
+     * 浅色舞台：相加混合（lighter）在浅底上会迅速烧成白色，
+     * 亮核与整体柔光都要换模式或直接跳过。
+     */
+    const lightStage = isLightStage(bgStage)
     const hasCustom = !!bgCfg?.customImage
     if (bgStage !== 'none' || hasCustom) {
       // 跟随配色时把频谱两端色传给背景，否则用预设固定色
@@ -373,7 +467,7 @@ export class SpectrumRenderer {
          * 亮核色往往是白色，在浅色背景上呼吸会完全看不见；
          * 取渐变中段（通常是主题的主色相）才看得出来。
          */
-        breatheColors(),
+        this.breatheColors(),
         dt
       )
     }
@@ -398,15 +492,31 @@ export class SpectrumRenderer {
      *   scale 只放大/缩小图形本身（柱数不变，视觉上更密或更疏）
      * 用 translate→scale→translate 保证围绕中心而不是左上角缩放。
      */
-    const scale = Math.max(0.1, off?.scale ?? 1)
+    /*
+     * 鼓点脉动：重拍时整幅频谱轻微放大一点点（最多 1.6%）。
+     *
+     * 幅度必须很小 —— 超过 3% 就会变成"画面在抖"，而不是"跟着鼓点呼吸"。
+     * 真正的冲击力交给亮度（柔光/光晕），尺寸只做暗示。
+     */
+    /*
+     * 鼓点冲击：pulse 在命中鼓点那一帧为 1，随后按半衰期衰减。
+     * beat 是它的可调版本（细调参数 beatStrength），所有"跟着鼓点呼吸"的
+     * 效果都读它 —— 集中在一处，将来要改手感只改这里。
+     */
+    const beat = Math.min(1, pulse * (off?.effects.tuning.beatStrength ?? 1))
+    const beatScale = 1 + Math.min(0.016, beat * 0.016)
+    const scale = Math.max(0.1, off?.scale ?? 1) * beatScale
     const scaled = Math.abs(scale - 1) > 0.001
-    if (shifted || scaled) {
+    // 内容区缩放后要整体挪到画布中间；与用户偏移叠加
+    const inset = this.contentX !== 0 || this.contentY !== 0
+    const transformed = shifted || scaled || inset
+    if (transformed) {
       ctx.save()
-      ctx.translate(shiftX, shiftY)
+      ctx.translate(shiftX + this.contentX, shiftY + this.contentY)
       if (scaled) {
-        ctx.translate(this.cssWidth / 2, this.cssHeight / 2)
+        ctx.translate(this.contentW / 2, this.contentH / 2)
         ctx.scale(scale, scale)
-        ctx.translate(-this.cssWidth / 2, -this.cssHeight / 2)
+        ctx.translate(-this.contentW / 2, -this.contentH / 2)
       }
     }
     // 形态切换过渡叠在平移之上，用 save/restore 保证不影响后续帧
@@ -423,7 +533,7 @@ export class SpectrumRenderer {
     const fill = this.gradient.value
     if (!fill) {
       if (switchFade < 1) ctx.restore()
-      if (shifted || scaled) ctx.restore()
+      if (transformed) ctx.restore()
       return
     }
 
@@ -447,6 +557,13 @@ export class SpectrumRenderer {
     const { x, edgeHeight, edgeAlpha, maxHalf, centerY, barWidth, radius } = layout
     const n = Math.min(count, layout.count)
     if (this.halfs.length < n) this.halfs = new Float32Array(n)
+    // 逐柱颜色每帧只算一次：形态绘制器、能量流光、柱顶辉光用的是同一份
+    if (fx?.spectrumColor && colors) {
+      this.palette.configure(colors.stops, n)
+      const barColors = this.barColors
+      const span = n > 1 ? n - 1 : 1
+      for (let i = 0; i < n; i++) barColors[i] = this.palette.at(i, i / span, levels[i])
+    }
 
     const halfs = this.halfs
     // 整体能量：用于辉光、光晕跟随音乐起伏
@@ -492,7 +609,13 @@ export class SpectrumRenderer {
 
     // 背景光晕：底部中央从下往上打光。
     // 透明档必须跳过 —— 它会铺满整个画布，把桌面壁纸糊掉。
+    // energy 加上鼓点脉冲：重拍时光晕会跟着亮一下，律动感来自这里。
+    const energyWithBeat = Math.min(1, energy + beat * 0.3)
     if (fx?.aura && colors && !this.transparentBackground) {
+      // 背景光晕属于「铺满整屏」的那一层：内容缩放时它不跟着缩，
+      // 所以临时回到画布坐标系再画
+      ctx.save()
+      ctx.setTransform(this.sizeDpr, 0, 0, this.sizeDpr, 0, 0)
       // 圆形形态的光晕打在圆心，条形形态贴底
       if (isPolar(shape)) {
         effects.drawAura(
@@ -500,7 +623,7 @@ export class SpectrumRenderer {
           this.cssWidth,
           this.cssHeight,
           ends.last,
-          energy,
+          energyWithBeat,
           intensity,
           {
             x: this.cssWidth / 2,
@@ -522,18 +645,26 @@ export class SpectrumRenderer {
           tune?.auraSize ?? 1
         )
       }
+      ctx.restore()
     }
 
-    // 粒子底层：氛围尘埃画在频谱之前，负责空间纵深，不抢主体
+    // 粒子底层：氛围尘埃画在频谱之前，负责空间纵深，不抢主体。
+    // 它属于背景层：铺满整屏，不跟着内容缩放
     if (this.showParticles && dt > 0) {
       // 这里只发射；物理与绘制在上下两处分层进行
       this.particles.emitAmbient(this.cssWidth, this.cssHeight, dt, Math.random)
     }
-    if (this.showParticles) this.particles.drawAmbient(ctx)
+    if (this.showParticles) {
+      ctx.save()
+      ctx.setTransform(this.sizeDpr, 0, 0, this.sizeDpr, 0, 0)
+      this.particles.drawAmbient(ctx)
+      ctx.restore()
+    }
 
     // 频谱主体：按所选形态绘制
     this.drawShape(
       shape,
+      ctx,
       halfs,
       n,
       x,
@@ -555,7 +686,42 @@ export class SpectrumRenderer {
     )
     ctx.globalAlpha = 1
 
-    const denom = n > 1 ? n - 1 : 1
+    /*
+     * 叠加形态：直接画在主画布上，靠代理把每个 globalAlpha 乘上叠加层透明度。
+     *
+     * 不用离屏画布合成的原因：那是每帧一次整幅清空 + 整幅 drawImage，
+     * 实测会把 p95 顶到 33ms 以上；代理方案没有额外合成开销。
+     * save/restore 包住整段：绘制器会留下各种状态，不能影响后面的特效。
+     */
+    const overlayShape = appearance?.shape2 ?? 'none'
+    const overlayAlpha = Math.max(0, Math.min(1, appearance?.shape2Opacity ?? 0.55)) * switchFade
+    if (overlayShape !== 'none' && overlayShape !== shape && overlayAlpha > 0.01) {
+      ctx.save()
+      this.drawShape(
+        overlayShape,
+        createAlphaContext(ctx, overlayAlpha),
+        halfs,
+        n,
+        x,
+        edgeAlpha,
+        levels,
+        barWidth,
+        radius,
+        centerY,
+        colors,
+        ends,
+        fill,
+        fx?.spectrumColor === true,
+        fx?.verticalGradient !== false,
+        intensity,
+        this.mirrored,
+        appearance0?.barStyle ?? 'flat',
+        appearance0?.edge?.hollow === true,
+        appearance0?.edge?.outline === true
+      )
+      ctx.restore()
+    }
+
     const radialShape = isPolar(shape)
     if (radialShape) this.prepareRadialEmitters(shape, levels, n)
 
@@ -569,7 +735,7 @@ export class SpectrumRenderer {
       for (let i = 0; i < n; i++) {
         const half = halfs[i]
         if (half < 4) continue
-        const color = fx.spectrumColor ? spectrumColorAt(colors, i / denom, levels[i]) : ends.first
+        const color = fx.spectrumColor ? this.barColors[i] : ends.first
         effects.drawEnergyFlow(
           ctx,
           x[i],
@@ -577,7 +743,8 @@ export class SpectrumRenderer {
           barWidth,
           this.mirrored ? half * 2 : half,
           color,
-          i * 0.137,
+          // 每根柱一个固定的伪随机相位：流光是零星冒出来的，不是齐步走
+          flowPhase(i),
           intensity * edgeAlpha[i]
         )
       }
@@ -589,8 +756,8 @@ export class SpectrumRenderer {
       for (let i = 0; i < n; i++) {
         const half = halfs[i]
         if (half < 2) continue
-        const color = fx.spectrumColor ? spectrumColorAt(colors, i / denom, levels[i]) : ends.last
-        if (isPolar(shape)) {
+        const color = fx.spectrumColor ? this.barColors[i] : ends.last
+        if (radialShape) {
           effects.drawBloom(
             ctx,
             this.emitX[i],
@@ -650,7 +817,7 @@ export class SpectrumRenderer {
         ctx,
         levels,
         n,
-        this.cssWidth,
+        this.contentW,
         centerY,
         maxHalf,
         withAlpha(ends.last, 0.9),
@@ -683,8 +850,12 @@ export class SpectrumRenderer {
 
     // 景深：边缘压暗，突出中间主体。
     // 透明档跳过：它是全画布的半透明遮罩，会盖住壁纸。
+    // 铺满整屏，不跟着内容缩放。
     if (fx?.depthBlur && !this.transparentBackground && this.budget.allowDepth) {
+      ctx.save()
+      ctx.setTransform(this.sizeDpr, 0, 0, this.sizeDpr, 0, 0)
       effects.applyDepth(ctx, this.cssWidth, this.cssHeight, intensity)
+      ctx.restore()
     }
 
     // 居中亮核：参考图的核心特征，让柱体像是从一条发光的线里长出来。
@@ -692,17 +863,16 @@ export class SpectrumRenderer {
     if (fx?.aura && colors) {
       effects.drawCoreGlow(
         ctx,
-        this.cssWidth,
-        this.cssHeight,
+        this.contentW,
+        this.contentH,
         centerY,
         // 主题可以单独指定亮核色（深色柱体时需要亮的基线）
         colors?.core || ends.last,
-        energy,
+        energyWithBeat,
         intensity,
         tune?.auraSize ?? 1,
         isPolar(shape),
-        // 浅色舞台背景要换混合模式，否则亮核会烧成白色
-        bgStage === 'glass' || bgStage === 'paper' || bgStage === 'mono'
+        lightStage
       )
     }
 
@@ -721,7 +891,22 @@ export class SpectrumRenderer {
     }
 
     if (switchFade < 1) ctx.restore()
-    if (shifted || scaled) ctx.restore()
+    if (transformed) ctx.restore()
+
+    /*
+     * 整体柔光：整帧最后一次叠加，画在所有变换之外（屏幕空间），
+     * 这样平移与缩放不会把光晕带偏。
+     * 浅色背景跳过：相加混合在浅底上会迅速饱和成白色。
+     */
+    if (fx?.glow && !lightStage && this.budget.allowBloom) {
+      const strength = (0.2 + mood * 0.3 + beat * 0.28) * intensity * (tune?.glowStrength ?? 1)
+      this.glow.apply(ctx, this.canvas, {
+        width: this.cssWidth,
+        height: this.cssHeight,
+        size: tune?.glowSize ?? 1,
+        strength
+      })
+    }
   }
 
   /**
@@ -823,6 +1008,7 @@ export class SpectrumRenderer {
 
   private drawShape(
     shape: SpectrumShape,
+    ctx: CanvasRenderingContext2D,
     halfs: Float32Array,
     n: number,
     x: Float32Array,
@@ -843,11 +1029,10 @@ export class SpectrumRenderer {
     hollow: boolean,
     outline: boolean
   ): void {
-    const ctx = this.ctx
-    const denom = n > 1 ? n - 1 : 1
     const pitch = n > 1 ? x[1] - x[0] : barWidth
+    const barColors = this.barColors
     const colorAt = (i: number): string | CanvasGradient =>
-      useSpectrumColor && colors ? spectrumColorAt(colors, i / denom, levels[i]) : fallback
+      useSpectrumColor && colors ? (barColors[i] ?? fallback) : fallback
 
     // 形态绘制上下文：抽出来的绘制器只依赖这个对象
     const paintContext: ShapeContext = {
@@ -872,8 +1057,8 @@ export class SpectrumRenderer {
       outline,
       colorAt,
       pitch,
-      cssWidth: this.cssWidth,
-      cssHeight: this.cssHeight,
+      cssWidth: this.contentW,
+      cssHeight: this.contentH,
       barPath: (c, bx, topY, w, h, r, style) => this.barPath(c, bx, topY, w, h, r, style)
     }
 
@@ -966,9 +1151,12 @@ export class SpectrumRenderer {
           // 3) 柱顶高光：上下各一条，强化"发光端"的观感
           if (half > 6) {
             ctx.globalAlpha = alpha
-            this.effects.drawTipHighlight(ctx, x[i], centerY - half, barWidth, '#ffffff', levels[i])
+            // 高光用「柱色提亮」而不是纯白：纯白在密柱上会连成一串白点，
+            // 看起来像虚线描边，反而抢了主体的颜色。
+            const tipColor = typeof base === 'string' ? shade(base, 1.55) : '#ffffff'
+            this.effects.drawTipHighlight(ctx, x[i], centerY - half, barWidth, tipColor, levels[i])
             if (mirrored) {
-              this.effects.drawTipHighlight(ctx, x[i], centerY + half, barWidth, '#ffffff', levels[i])
+              this.effects.drawTipHighlight(ctx, x[i], centerY + half, barWidth, tipColor, levels[i])
             }
           }
         }
@@ -988,15 +1176,33 @@ export class SpectrumRenderer {
       this.emitDX = new Float32Array(n)
       this.emitDY = new Float32Array(n)
     }
-    const cx = this.cssWidth / 2
-    const cy = this.cssHeight / 2
+    const cx = this.contentW / 2
+    const cy = this.contentH / 2
     if (shape === 'spokes') {
-      const short2 = Math.min(this.cssWidth, this.cssHeight)
+      const short2 = Math.min(this.contentW, this.contentH)
       const inner = short2 * 0.1
       const span = short2 * 0.36
       for (let i = 0; i < n; i++) {
         const angle = (i / n) * TAU - Math.PI / 2
         const r = inner + levels[i] * span
+        this.emitX[i] = cx + Math.cos(angle) * r
+        this.emitY[i] = cy + Math.sin(angle) * r
+        this.emitDX[i] = Math.cos(angle)
+        this.emitDY[i] = Math.sin(angle)
+      }
+      return
+    }
+    if (shape === 'arcs') {
+      // 与 paintArcs 的分环保持一致：第 i 根柱落在它所属那一圈上，朝外发射
+      const short = Math.min(this.contentW, this.contentH)
+      const base = short * 0.13
+      const span = short * 0.28
+      const rings = Math.min(6, Math.max(2, Math.floor(n / 40)))
+      const ringGap = span / rings
+      for (let i = 0; i < n; i++) {
+        const k = Math.min(rings - 1, Math.floor((i / n) * rings))
+        const angle = (i / n) * TAU - Math.PI / 2
+        const r = base + k * ringGap + levels[i] * ringGap * 0.85
         this.emitX[i] = cx + Math.cos(angle) * r
         this.emitY[i] = cy + Math.sin(angle) * r
         this.emitDX[i] = Math.cos(angle)
@@ -1140,9 +1346,14 @@ export class SpectrumRenderer {
   private relayout(): void {
     const appearance = this.appearance
     if (!appearance || this.cssWidth === 0 || this.cssHeight === 0) return
+    // 内容区：按占屏比例缩放后居中
+    this.contentW = this.cssWidth * this.contentScale
+    this.contentH = this.cssHeight * this.contentScale
+    this.contentX = (this.cssWidth - this.contentW) / 2
+    this.contentY = (this.cssHeight - this.contentH) / 2
     this.layout.configure({
-      width: this.cssWidth,
-      height: this.cssHeight,
+      width: this.contentW,
+      height: this.contentH,
       barWidth: appearance.barWidth,
       barGap: appearance.barGap,
       barRadius: appearance.barRadius,
@@ -1150,10 +1361,35 @@ export class SpectrumRenderer {
       layoutMode: appearance.layoutMode,
       // 偏移只参与边缘淡出的位置计算，尺寸与布局不变；绘制靠 render() 的平移。
       // Layout 里按比例计算，所以这里换算成比例。
-      offsetX: appearance.offsetX / Math.max(1, this.cssWidth)
+      offsetX: appearance.offsetX / Math.max(1, this.contentW)
     })
-    this.gradient.rebuild(this.ctx, this.cssWidth, appearance.edgeFade, appearance.gradient)
+    this.gradient.rebuild(this.ctx, this.contentW, appearance.edgeFade, appearance.gradient)
   }
+}
+
+/** 每根柱的流光相位：按柱序号取伪随机，避免整排齐步走 */
+function flowPhase(index: number): number {
+  const v = Math.sin(index * 12.9898 + 4.1414) * 43758.5453
+  return v - Math.floor(v)
+}
+
+/**
+ * 影响布局与渐变的字段签名。 *
+ * applyAppearance 会被任何设置变更触发（改音频、改歌词、改系统透明度都会），
+ * 用签名挡掉「内容没变」的那几次重排：重排要重算全部柱坐标并重建 CanvasGradient。
+ */
+function layoutSignature(a: AppearanceSettings): string {
+  return [
+    a.barWidth,
+    a.barGap,
+    a.barRadius,
+    a.edgeFade,
+    a.layoutMode,
+    a.offsetX,
+    a.gradient.stops.join(','),
+    a.gradient.edge,
+    a.gradient.core
+  ].join('|')
 }
 
 /**
@@ -1161,7 +1397,6 @@ export class SpectrumRenderer {
  * 用于从配色派生出"更亮的冷白"（高频星尘）和"更暗的冷灰"（氛围尘埃），
  * 保证粒子与频谱同源，而不是另外写死一套颜色。
  */
-
 function liftTowardWhite(hex: string, factor: number): string {
   const m = /^#([0-9a-fA-F]{6})$/.exec(hex)
   if (!m) return hex

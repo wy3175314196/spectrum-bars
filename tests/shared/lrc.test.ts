@@ -101,3 +101,26 @@ describe('findCurrentLine', () => {
     expect(findCurrentLine([], 5000)).toBe(-1)
   })
 })
+
+describe('parseLrc 逐字时间轴', () => {
+  it('解析 <mm:ss.xx> 标记，正文里不留标记', () => {
+    const doc = parseLrc('[00:01.00]<00:01.00>第一<00:01.50>句')
+    expect(doc.lines[0].text).toBe('第一句')
+    expect(doc.lines[0].words).toEqual([
+      { time: 1000, text: '第一' },
+      { time: 1500, text: '句' }
+    ])
+  })
+
+  it('没有标记的行不带 words 字段', () => {
+    const doc = parseLrc('[00:01.00]普通一句')
+    expect(doc.lines[0].words).toBeUndefined()
+  })
+
+  it('标记与行时间戳混在一起也能解析', () => {
+    const doc = parseLrc('[00:10.00][01:20.00]<00:10.00>副<00:10.50>歌')
+    expect(doc.lines).toHaveLength(2)
+    expect(doc.lines[0].text).toBe('副歌')
+    expect(doc.lines[0].words?.[1].time).toBe(10500)
+  })
+})

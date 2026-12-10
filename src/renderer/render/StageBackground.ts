@@ -1,4 +1,5 @@
 import type { StageBackground } from '../../shared/settings'
+import { isLightStage } from './lightStages'
 
 /**
  * 舞台背景：为频谱专门做的一层底图。
@@ -17,11 +18,33 @@ interface CacheKey {
   w: number
   h: number
   stage: StageBackground
-  opacity: number
-  /** 跟随配色时的两端色；不跟随为空串，进缓存键以区分 */
+  /**
+   * 跟随配色时的两端色；不跟随为空串，进缓存键以区分。
+   *
+   * 刻意不含 opacity：底图本身与不透明度无关（它只在 drawImage 时用 globalAlpha 施加），
+   * 放进键里会让拖「舞台不透明度」滑块的每一步都整幅重建离屏画布。
+   */
   tintA: string
   tintB: string
 }
+
+/** 主题色串按原字符串缓存解析结果：每帧 split + filter 会持续制造垃圾 */
+const tintCache = new Map<string, string[]>()
+function parseTints(tints: string): string[] {
+  const hit = tintCache.get(tints)
+  if (hit) return hit
+  const colors = tints.split('|').filter(Boolean)
+  if (tintCache.size > 64) tintCache.clear()
+  tintCache.set(tints, colors)
+  return colors
+}
+
+/** 呼吸光晕的三团光：位置错开，中心主光 + 左上 / 右下辅光 */
+const GLOW_SPOTS = [
+  { x: 0.5, y: 0.5, r: 0.72, k: 1 },
+  { x: 0.26, y: 0.34, r: 0.5, k: 0.55 },
+  { x: 0.74, y: 0.68, r: 0.46, k: 0.45 }
+]
 
 export class StageBackgroundPainter {
   /** 用户自定义壁纸图片，由渲染层注入 */
@@ -32,6 +55,10 @@ export class StageBackgroundPainter {
 
   private canvas: HTMLCanvasElement | null = null
   private key: CacheKey | null = null
+  /** 呼吸光晕的渐变缓存：尺寸/明暗/颜色变化时才重建 */
+  private glowKey = ''
+  private glowCtx: CanvasRenderingContext2D | null = null
+  private glowGradients: CanvasGradient[] = []
 
   /**
    * 背景飘浮粒子。
@@ -68,6 +95,17 @@ export class StageBackgroundPainter {
       if (this.customKey === dataUrl) this.customImage = img
     }
     img.src = dataUrl
+  }
+
+  /** 释放离屏画布、缓存渐变与壁纸图；预览器卸载时调用 */
+  dispose(): void {
+    this.canvas = null
+    this.key = null
+    this.customImage = null
+    this.customKey = ''
+    this.glowGradients = []
+    this.glowKey = ''
+    this.glowCtx = null
   }
 
   draw(
@@ -132,11 +170,10 @@ export class StageBackgroundPainter {
       w,
       h,
       stage,
-      opacity,
       tintA: followPalette ? tintA : '',
       tintB: followPalette ? tintB : ''
     }
-    this.lightStage = stage === 'glass' || stage === 'paper' || stage === 'mono'
+    this.lightStage = isLightStage(stage)
     if (!this.canvas || !this.sameKey(key)) {
       this.build(key)
       this.key = key
@@ -170,35 +207,49 @@ export class StageBackgroundPainter {
     tints: string
   ): void {
     if (!tints || energy <= 0.02) return
-    const colors = tints.split('|').filter(Boolean)
+    const colors = parseTints(tints)
     if (colors.length === 0) return
 
     const light = this.lightStage
     const peak = (light ? 0.8 : 0.42) * energy * Math.min(1, opacity)
     if (peak <= 0.01) return
 
-    ctx.save()
-    ctx.globalCompositeOperation = light ? 'multiply' : 'lighter'
-
-    // 最多三团，位置错开：中心主光 + 左上 / 右下辅光
-    const spots = [
-      { x: 0.5, y: 0.5, r: light ? 0.62 : 0.72, k: 1 },
-      { x: 0.26, y: 0.34, r: 0.5, k: 0.55 },
-      { x: 0.74, y: 0.68, r: 0.46, k: 0.45 }
-    ]
-    for (let i = 0; i < spots.length; i++) {
-      const color = colors[i % colors.length]
-      const s = spots[i]
-      const a = peak * s.k
-      if (a <= 0.008) continue
-      const g = ctx.createRadialGradient(w * s.x, h * s.y, 0, w * s.x, h * s.y, Math.max(w, h) * s.r)
-      g.addColorStop(0, withAlpha(color, a))
-      g.addColorStop(0.45, withAlpha(color, a * 0.4))
-      g.addColorStop(1, withAlpha(color, 0))
-      ctx.fillStyle = g
-      ctx.fillRect(0, 0, w, h)
+    /*
+     * 渐变对象按「尺寸 + 明暗 + 颜色」缓存，逐帧只改 globalAlpha。
+     *
+     * 原来的写法每帧建 3 个径向渐变 + 9 个 rgba 字符串；
+     * 颜色与几何都不随时间变，变的只有强度，而强度正好等价于整体 alpha。
+     */
+    const key = `${w}x${h}|${light ? 1 : 0}|${tints}`
+    if (key !== this.glowKey || this.glowCtx !== ctx) {
+      this.glowKey = key
+      this.glowCtx = ctx
+      this.glowGradients = GLOW_SPOTS.map((s, i) => {
+        const color = colors[i % colors.length]
+        const g = ctx.createRadialGradient(
+          w * s.x,
+          h * s.y,
+          0,
+          w * s.x,
+          h * s.y,
+          Math.max(w, h) * (light && i === 0 ? 0.62 : s.r)
+        )
+        g.addColorStop(0, withAlpha(color, 1))
+        g.addColorStop(0.45, withAlpha(color, 0.4))
+        g.addColorStop(1, withAlpha(color, 0))
+        return g
+      })
     }
 
+    ctx.save()
+    ctx.globalCompositeOperation = light ? 'multiply' : 'lighter'
+    for (let i = 0; i < GLOW_SPOTS.length; i++) {
+      const a = peak * GLOW_SPOTS[i].k
+      if (a <= 0.008) continue
+      ctx.globalAlpha = Math.min(1, a)
+      ctx.fillStyle = this.glowGradients[i]
+      ctx.fillRect(0, 0, w, h)
+    }
     ctx.restore()
   }
 
@@ -246,7 +297,7 @@ export class StageBackgroundPainter {
     tints: string
   ): void {
     if (!tints) return
-    const colors = tints.split('|').filter(Boolean)
+    const colors = parseTints(tints)
     if (colors.length === 0) return
 
     this.ensureParticles(w, h)
@@ -282,13 +333,7 @@ export class StageBackgroundPainter {
   private sameKey(k: CacheKey): boolean {
     const c = this.key
     return (
-      !!c &&
-      c.w === k.w &&
-      c.h === k.h &&
-      c.stage === k.stage &&
-      c.tintA === k.tintA &&
-      c.tintB === k.tintB &&
-      Math.abs(c.opacity - k.opacity) < 0.001
+      !!c && c.w === k.w && c.h === k.h && c.stage === k.stage && c.tintA === k.tintA && c.tintB === k.tintB
     )
   }
 

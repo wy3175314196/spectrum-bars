@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import type { Dirent } from 'node:fs'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { app } from 'electron'
 import type { LyricDoc } from '../../shared/lyrics/lrc'
@@ -332,6 +332,29 @@ export interface LyricCandidate {
  *    600  长标题包含匹配，按长度差递减
  *    500  短标题的整体形态匹配
  */
+/**
+ * 目录里的 .lrc 文件名缓存，按目录 mtime 失效。
+ *
+ * 歌词候选面板每 2 秒问一次，一次查询里同一个目录会被读三遍
+ * （findLyricFile、loadLyrics、listLyricCandidates 各一遍）。
+ * 大歌词库下每次都是几十毫秒的同步遍历，而主线程同时在转发 PCM。
+ */
+const lrcListingCache = new Map<string, { mtime: number; names: string[] }>()
+
+function listLrcNames(dir: string): string[] {
+  try {
+    const mtime = statSync(dir).mtimeMs
+    const hit = lrcListingCache.get(dir)
+    // 目录 mtime 在增删改文件名时变化；只改文件内容不影响这里（我们也只看名字）
+    if (hit && hit.mtime === mtime) return hit.names
+    const names = readdirSync(dir).filter(raw => /\.lrc$/i.test(raw))
+    lrcListingCache.set(dir, { mtime, names })
+    return names
+  } catch {
+    return []
+  }
+}
+
 export function listLyricCandidates(
   title: string,
   artist: string,
@@ -344,14 +367,7 @@ export function listLyricCandidates(
   const out: LyricCandidate[] = []
 
   for (const dir of dirs) {
-    let names: string[]
-    try {
-      names = readdirSync(dir)
-    } catch {
-      continue
-    }
-    for (const raw of names) {
-      if (!/\.lrc$/i.test(raw)) continue
+    for (const raw of listLrcNames(dir)) {
       const full = join(dir, raw)
       if (seen.has(full)) continue
       seen.add(full)
@@ -414,7 +430,11 @@ export function loadLyrics(
   searchDirs: string[] = [],
   overrides: Record<string, string> = {}
 ): { doc: LyricDoc; file: string } | null {
-  const file = findLyricFile(title, artist, searchDirs, overrides)
+  return loadLyricsFromFile(findLyricFile(title, artist, searchDirs, overrides))
+}
+
+/** 已经知道用哪个文件时直接解析，省掉一次查找（查找要遍历歌词目录） */
+export function loadLyricsFromFile(file: string | null): { doc: LyricDoc; file: string } | null {
   if (!file) return null
   try {
     const doc = parseLrc(readFileSync(file, 'utf8'))
@@ -430,6 +450,8 @@ export function loadLyrics(
  */
 export class MediaWatcher {
   private timer: ReturnType<typeof setInterval> | null = null
+  /** 兜底轮询间隔（毫秒），常驻探针放弃后才用得上 */
+  private intervalMs = 1000
   private busy = false
   private last: MediaState = EMPTY
   private listening = false
@@ -472,8 +494,9 @@ export class MediaWatcher {
   start(intervalMs = 1000): void {
     if (this.listening) return
     this.listening = true
-    // 优先常驻进程：每 400ms 探测一次，换歌几乎立刻反映出来。
-    // 它反复启动失败时 onGiveUp 会把 probe 置空，poll 随即走兜底路径。
+    this.intervalMs = intervalMs
+    // 优先常驻进程：每 250ms 探测一次，换歌几乎立刻反映出来。
+    // 它反复启动失败时 onGiveUp 会把 probe 置空，并起兜底定时器。
     this.probe = new MediaProbe({
       onLine: line => {
         if (this.listening) this.consumeLine(line)
@@ -482,12 +505,21 @@ export class MediaWatcher {
         console.warn(`[media] 常驻探测放弃：${reason}，回退到逐次探测`)
         this.probe?.stop()
         this.probe = null
+        this.startFallback()
       }
     })
     this.probe.start()
-    // 兜底定时器：probe 为空时才真正起进程
-    const tick = (): void => void this.poll()
-    this.timer = setInterval(tick, intervalMs)
+  }
+
+  /**
+   * 兜底定时器：只在常驻探针不可用时才起。
+   *
+   * 探针活着时 poll() 会直接返回，定时器纯属空转；
+   * 而探针一旦放弃就不再有回调，必须有人接手。
+   */
+  private startFallback(): void {
+    if (!this.listening || this.timer !== null) return
+    this.timer = setInterval(() => void this.poll(), this.intervalMs)
   }
 
   stop(): void {

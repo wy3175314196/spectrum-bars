@@ -29,6 +29,21 @@ export interface DisplayArea {
 const EDGE_MARGIN = 0
 
 /**
+ * 选出频谱窗口该铺的那块屏。
+ *
+ * displayId 为 null、或者那块屏已经拔掉时都回退主屏 ——
+ * 设置里存的是 Electron 的 display id，拔插后 id 会变，不能当成永久标识。
+ */
+export function pickDisplay<T extends { id: number }>(
+  displays: T[],
+  displayId: number | null,
+  primary: T
+): T {
+  if (displayId === null) return primary
+  return displays.find(display => display.id === displayId) ?? primary
+}
+
+/**
  * 计算启动时的窗口矩形：始终在主屏工作区居中，尺寸按屏幕自适应。
  *
  * 为什么不沿用上次的位置：用户要求"每次启动都在屏幕中心"。

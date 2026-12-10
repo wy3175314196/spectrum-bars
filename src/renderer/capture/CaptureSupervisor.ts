@@ -23,6 +23,16 @@ export class CaptureSupervisor {
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private retries = 0
   private disposed = false
+  /**
+   * open/close 全部串行执行。
+   *
+   * provider 是单实例：两个 start/restart 交错时，后到的 close() 会把前一个刚开好的
+   * 会话拆掉（表现为"采集莫名断开"）。排队之后同一时刻只有一个操作在动，
+   * 任何"关掉自己刚开的会话"都只会关到自己那一份。
+   */
+  private chain: Promise<void> = Promise.resolve()
+  /** 当前是否有已打开的会话；用来避免叠着开，也避免关掉别人的会话 */
+  private sessionOpen = false
 
   constructor(
     private readonly graph: AudioGraph,
@@ -56,18 +66,71 @@ export class CaptureSupervisor {
     this.emit()
   }
 
-  async start(): Promise<void> {
+  start(): Promise<void> {
+    return this.enqueue(() => this.doStart())
+  }
+
+  restart(_reason: string): Promise<void> {
+    return this.enqueue(() => this.doRestart())
+  }
+
+  /** 关掉当前会话；返回的 Promise 在关闭完成后兑现，调用方据此决定后续动作 */
+  dispose(): Promise<void> {
+    this.disposed = true
+    this.cancelPending()
+    if (this.noticeTimer !== null) {
+      clearTimeout(this.noticeTimer)
+      this.noticeTimer = null
+    }
+    this.generation++
+    this.graph.detach()
+    this.sessionOpen = false
+    return this.enqueue(() => this.provider.close())
+  }
+
+  /**
+   * 排队执行并吞掉失败。
+   *
+   * 调用方多数是 `void this.restart(...)`：让 rejection 冒出去只会变成
+   * 未捕获异常，界面不会有任何反应。
+   */
+  private enqueue(task: () => Promise<void>): Promise<void> {
+    const run = this.chain.then(task, task)
+    this.chain = run.catch((err: unknown) => {
+      console.warn('[spectrum] 采集操作失败', err)
+    })
+    return this.chain
+  }
+
+  private async doRestart(): Promise<void> {
+    if (this.disposed) return
+    this.cancelPending()
+    this.generation++
+    this.graph.detach()
+    this.sessionOpen = false
+    await this.provider.close()
+    await this.doStart()
+  }
+
+  private async doStart(): Promise<void> {
     if (this.disposed) return
     this.cancelPending()
     const generation = ++this.generation
     const abort = new AbortController()
     this.abort = abort
     this.setState('starting', null)
+    // 上一次启动留下的会话必须先关掉：provider 是单实例，不能叠着开
+    if (this.sessionOpen) {
+      this.sessionOpen = false
+      await this.provider.close()
+    }
 
     try {
       const ctx = this.graph.context
       const node = await this.provider.open(ctx, this.sourceId, abort.signal)
+      this.sessionOpen = true
       if (this.disposed || generation !== this.generation) {
+        this.sessionOpen = false
         await this.provider.close()
         return
       }
@@ -81,6 +144,7 @@ export class CaptureSupervisor {
       }
       if (ctx.state !== 'running') {
         this.graph.detach()
+        this.sessionOpen = false
         await this.provider.close()
         this.setState('needs-gesture', '音频被系统挂起，点击窗口任意处恢复')
         return
@@ -91,15 +155,6 @@ export class CaptureSupervisor {
       if (this.disposed || generation !== this.generation || abort.signal.aborted) return
       this.fail(err)
     }
-  }
-
-  async restart(_reason: string): Promise<void> {
-    if (this.disposed) return
-    this.cancelPending()
-    this.generation++
-    this.graph.detach()
-    await this.provider.close()
-    await this.start()
   }
 
   selectSource(id: string | null): void {
@@ -136,18 +191,6 @@ export class CaptureSupervisor {
       this.emit()
     }, ms)
     this.emit()
-  }
-
-  dispose(): void {
-    this.disposed = true
-    this.cancelPending()
-    if (this.noticeTimer !== null) {
-      clearTimeout(this.noticeTimer)
-      this.noticeTimer = null
-    }
-    this.generation++
-    this.graph.detach()
-    void this.provider.close()
   }
 
   private async recoverContext(): Promise<void> {

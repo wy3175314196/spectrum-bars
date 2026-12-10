@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { FFT_SIZES } from '../../shared/constants'
+import type { DisplayInfo } from '../../shared/ipc'
 import { QUALITY_LABELS } from '../../shared/quality'
 import type {
   AppSettings,
@@ -7,6 +8,7 @@ import type {
   FftSize,
   FpsLimit,
   LayoutMode,
+  OverlayShape,
   SettingsPatch,
   SpectrumShape
 } from '../../shared/settings'
@@ -19,8 +21,7 @@ import {
   LIMITS,
   PALETTES,
   SHAPE_LABELS,
-  SPECTRUM_SHAPES,
-  STOP_LIMITS
+  SPECTRUM_SHAPES
 } from '../../shared/settings'
 import { effectApplicability, effectInapplicableReason } from '../../shared/shapeCapability'
 import type { EngineStatus } from '../../shared/status'
@@ -28,7 +29,7 @@ import { themeAppearance } from '../../shared/themes'
 import type { SelectOption } from './controls/Fields'
 import { ColorField, SelectField, SwitchField } from './controls/Fields'
 import { LogSlider, Slider } from './controls/Slider'
-
+import { GradientEditor } from './GradientEditor'
 export interface SectionProps {
   settings: AppSettings
   onPatch: (patch: SettingsPatch) => void
@@ -48,7 +49,11 @@ const SHAPE_HINTS: Record<SpectrumShape, string> = {
   fork: '每根柱顶端分成两个叉角，音量越大张开越开',
   cloud: '每个频段散成一团点阵，能量越高点越多越大',
   beads: '每个频段是一颗珠子，能量越高珠子越大，珠子间有细线相连',
-  spokes: '每根频谱变成一条从中心向外辐射的直条，绕满一圈——彻底摆脱长条排布'
+  spokes: '每根频谱变成一条从中心向外辐射的直条，绕满一圈——彻底摆脱长条排布',
+  area: '把柱顶连成平滑曲线并向下填充成一整片发光的面，适合叠在别的形态下面',
+  arcs: '把频段分成若干组画成同心圆弧，半径随能量涨落，像水面涟漪',
+  tiles: '每根柱是一列方格，逐格点亮并留出暗格，像 LED 电平表',
+  ripples: '每个频段以基线上的点为圆心画几圈同心圆，像各自激起的水波'
 }
 
 const FFT_LABELS: Record<FftSize, string> = {
@@ -187,6 +192,26 @@ export function AppearanceSection({ settings, onPatch }: SectionProps) {
         onChange={v => applyShape(v as SpectrumShape)}
       />
       <SelectField
+        label="叠加形态"
+        value={a.shape2}
+        options={[
+          { value: 'none', label: '不叠加' },
+          ...SPECTRUM_SHAPES.map(s => ({ value: s, label: SHAPE_LABELS[s] }))
+        ]}
+        hint="与主形态同时绘制，两层叠在一起（比如「对称柱 + 声波面」= 柱子从一片光里长出来）"
+        onChange={v => onPatch({ appearance: { shape2: v as OverlayShape } })}
+      />
+      <Slider
+        label="叠加层透明度"
+        value={a.shape2Opacity}
+        min={0}
+        max={1}
+        step={0.05}
+        disabled={a.shape2 === 'none'}
+        display={a.shape2 === 'none' ? '未叠加' : `${Math.round(a.shape2Opacity * 100)}%`}
+        onChange={v => onPatch({ appearance: { shape2Opacity: v } })}
+      />
+      <SelectField
         label="柱体轮廓"
         value={a.barStyle}
         options={BAR_STYLES.map(s => ({ value: s, label: BAR_STYLE_LABELS[s] }))}
@@ -239,45 +264,12 @@ export function AppearanceSection({ settings, onPatch }: SectionProps) {
           </button>
         ))}
       </div>
-      {/* 色标列表：可增删，最多 STOP_LIMITS.max 个 */}
-      {a.gradient.stops.map((stop, index) => (
-        // biome-ignore lint/suspicious/noArrayIndexKey: 色标是位置列表，第 N 个色标的位置就是它的身份
-        <div className="stop-row" key={index}>
-          <ColorField
-            label={`色标 ${index + 1}`}
-            value={stop}
-            onChange={v => {
-              const next = [...a.gradient.stops]
-              next[index] = v
-              onPatch({ appearance: { gradient: { palette: 'custom', stops: next } } })
-            }}
-          />
-          <button
-            type="button"
-            className="stop-remove"
-            title="删除该色标"
-            disabled={a.gradient.stops.length <= STOP_LIMITS.min}
-            onClick={() => {
-              const next = a.gradient.stops.filter((_, i) => i !== index)
-              onPatch({ appearance: { gradient: { palette: 'custom', stops: next } } })
-            }}
-          >
-            ×
-          </button>
-        </div>
-      ))}
-      <button
-        type="button"
-        className="stop-add"
-        disabled={a.gradient.stops.length >= STOP_LIMITS.max}
-        onClick={() => {
-          // 在末尾追加一个取当前尾色的色标，用户再自行调整
-          const next = [...a.gradient.stops, a.gradient.stops[a.gradient.stops.length - 1] ?? '#ffffff']
-          onPatch({ appearance: { gradient: { palette: 'custom', stops: next } } })
-        }}
-      >
-        + 添加色标（{a.gradient.stops.length}/{STOP_LIMITS.max}）
-      </button>
+      {/* 色标：可视化渐变编辑器 */}
+      <GradientEditor
+        stops={a.gradient.stops}
+        palette={a.gradient.palette}
+        onChange={next => onPatch({ appearance: { gradient: next } })}
+      />
       <ColorField
         label="边缘色"
         value={a.gradient.edge}
@@ -452,6 +444,56 @@ export function AudioSection({ settings, onPatch, status }: SectionProps & { sta
   )
 }
 
+/**
+ * 频谱窗口铺在哪块屏上。
+ *
+ * 屏幕列表要向主进程要（渲染进程拿不到 Electron 的 screen 模块），
+ * 所以单独一个组件：只在挂载时拉一次，之后靠设置值驱动。
+ */
+function DisplayField({
+  value,
+  onChange
+}: {
+  value: number | null
+  onChange: (id: number | null) => void
+}): React.ReactElement {
+  const [displays, setDisplays] = useState<DisplayInfo[]>([])
+  useEffect(() => {
+    let alive = true
+    void window.spectrum.system
+      .displays()
+      .then(list => {
+        if (alive) setDisplays(list)
+      })
+      .catch(() => undefined)
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  const options: SelectOption<string>[] = [
+    { value: PRIMARY_DISPLAY, label: '主屏（跟随系统）' },
+    ...displays
+      .filter(display => !display.isPrimary)
+      .map(display => ({ value: String(display.id), label: display.label }))
+  ]
+  // 选中的屏已经拔掉时显示回退到主屏
+  const current =
+    value !== null && displays.some(display => display.id === value) ? String(value) : PRIMARY_DISPLAY
+
+  return (
+    <SelectField
+      label="显示屏幕"
+      value={current}
+      options={options}
+      hint="只有一块屏时不用管；选中的屏拔掉后自动回退主屏"
+      onChange={v => onChange(v === PRIMARY_DISPLAY ? null : Number(v))}
+    />
+  )
+}
+
+const PRIMARY_DISPLAY = 'primary'
+
 export function SystemSection({ settings, onPatch, status }: SectionProps & { status: EngineStatus }) {
   return (
     <section className="section">
@@ -474,6 +516,10 @@ export function SystemSection({ settings, onPatch, status }: SectionProps & { st
         onChange={v => onPatch({ system: { locked: v } })}
       />
       <div className="section__sub">窗口</div>
+      <DisplayField
+        value={settings.system.displayId}
+        onChange={id => onPatch({ system: { displayId: id } })}
+      />
       <Slider
         label="占屏比例"
         value={settings.system.fillRatio}
@@ -483,6 +529,9 @@ export function SystemSection({ settings, onPatch, status }: SectionProps & { st
         display={`${Math.round(settings.system.fillRatio * 100)}%`}
         onChange={v => onPatch({ system: { fillRatio: v } })}
       />
+      <span className="field__hint">
+        只缩放频谱内容：窗口、背景与歌词始终铺满屏幕，缩小后四周不会露出桌面
+      </span>
       <div className="section__sub">设置窗口</div>
       <Slider
         label="本窗口透明度"
@@ -691,6 +740,18 @@ export function LyricsSection({ settings, onPatch }: SectionProps) {
         hint="读取系统正在播放的曲目，按 LRC 时间轴同步高亮"
         checked={l.enabled}
         onChange={v => onPatch({ lyrics: { enabled: v } })}
+      />
+      <SwitchField
+        label="在线获取歌词"
+        hint="本地找不到时，按「歌手 - 歌名」向酷狗歌词接口查一次并下载到本地歌词目录；会把歌名与歌手发给该服务"
+        checked={l.online}
+        onChange={v => onPatch({ lyrics: { online: v } })}
+      />
+      <SwitchField
+        label="实时同步酷狗歌词"
+        hint="盯着酷狗客户端的本地歌词缓存：有新歌词就解密并导入程序的歌词目录，当前播放的歌立刻显示；只读本机文件，不联网"
+        checked={l.kugouSync}
+        onChange={v => onPatch({ lyrics: { kugouSync: v } })}
       />
       <Slider
         label="字号"
@@ -903,6 +964,19 @@ export function LyricsSection({ settings, onPatch }: SectionProps) {
         display={l.breathe === 0 ? '关闭' : `${(l.breathe * 100).toFixed(1)}%`}
         onChange={v => onPatch({ lyrics: { breathe: v / 100 } })}
       />
+      <Slider
+        label="颜色漂移"
+        value={Math.round(l.colorDrift * 100)}
+        min={LIMITS.lyricColorDrift.min * 100}
+        max={LIMITS.lyricColorDrift.max * 100}
+        step={5}
+        disabled={!l.enabled}
+        display={l.colorDrift === 0 ? '关闭' : `${Math.round(l.colorDrift * 100)}%`}
+        onChange={v => onPatch({ lyrics: { colorDrift: v / 100 } })}
+      />
+      <span className="field__hint">
+        歌词颜色按很慢的周期自己变化；纯白文字会被染上一点色彩，否则看不出变化
+      </span>
       <SwitchField
         label="切句消散"
         hint="旧的一句碎成粒子飘散；关掉更干净"
@@ -1028,8 +1102,10 @@ export function LyricsSection({ settings, onPatch }: SectionProps) {
  *
  * 每个分区都有一组参数，调乱之后逐个找回太费劲；
  * 这里一键恢复该分区的默认值（不影响其它分区）。
+ * 没有可重置内容的分区不传 onReset，就不渲染按钮 ——
+ * 一个点了没反应的「重置」比没有更糟。
  */
-export function SectionHead({ title, onReset }: { title: string; onReset: () => void }): React.ReactElement {
+export function SectionHead({ title, onReset }: { title: string; onReset?: () => void }): React.ReactElement {
   /*
    * 点击后短暂显示「已重置」。
    *
@@ -1037,23 +1113,36 @@ export function SectionHead({ title, onReset }: { title: string; onReset: () => 
    * 界面不会有任何变化。给一个明确的短反馈，用户才知道按钮是好的。
    */
   const [done, setDone] = useState(false)
+  const timerRef = useRef<number | null>(null)
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    },
+    []
+  )
   const handler = (): void => {
-    onReset()
+    onReset?.()
     setDone(true)
-    window.setTimeout(() => setDone(false), 900)
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current)
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null
+      setDone(false)
+    }, 900)
   }
 
   return (
     <div className="section__head">
       <h2 className="section__title">{title}</h2>
-      <button
-        type="button"
-        className={`section__reset${done ? ' is-done' : ''}`}
-        onClick={handler}
-        title={`恢复${title}的默认值`}
-      >
-        {done ? '已重置' : '重置'}
-      </button>
+      {onReset && (
+        <button
+          type="button"
+          className={`section__reset${done ? ' is-done' : ''}`}
+          onClick={handler}
+          title={`恢复${title}的默认值`}
+        >
+          {done ? '已重置' : '重置'}
+        </button>
+      )}
     </div>
   )
 }

@@ -131,7 +131,20 @@ function main() {
   }
 
   log('启动频谱条 …')
-  const child = spawn(electron, ['.', ...passthrough], { cwd: root, stdio: 'inherit', env })
+  /*
+   * 冒烟验证会往设置里注入补丁（SPECTRUM_SMOKE_EVAL），
+   * 还会和用户正在跑的实例抢单实例锁 —— 必须用独立的 userData，
+   * 否则验证一次就把用户的真实配置覆盖掉了。
+   */
+  const smoke = Boolean(process.env.SPECTRUM_SMOKE_SHOT)
+  const isolated = passthrough.some(arg => arg.startsWith('--user-data-dir'))
+  const extraArgs = smoke && !isolated ? [`--user-data-dir=${join(root, '.verify', 'userdata')}`] : []
+  if (extraArgs.length > 0) log('冒烟模式：改用隔离的 userData（.verify/userdata），不会动你的真实设置')
+  const child = spawn(electron, ['.', ...passthrough, ...extraArgs], {
+    cwd: root,
+    stdio: 'inherit',
+    env
+  })
   child.on('error', err => fail(`启动失败：${err.message}`))
   child.on('exit', (code, signal) => {
     if (signal) log(`已退出（信号 ${signal}）`)
